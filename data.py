@@ -1,78 +1,58 @@
-from __future__ import annotations
+import base64
+import io
+from typing import Optional
+from urllib.parse import unquote
 
-from typing import TYPE_CHECKING, Any
-
-import numpy as np
-
-if TYPE_CHECKING:
-    from contourpy._contourpy import CoordinateArray
+from fsspec import AbstractFileSystem
 
 
-def simple(
-    shape: tuple[int, int], want_mask: bool = False,
-) -> tuple[CoordinateArray, CoordinateArray, CoordinateArray | np.ma.MaskedArray[Any, Any]]:
-    """Return simple test data consisting of the sum of two gaussians.
+class DataFileSystem(AbstractFileSystem):
+    """A handy decoder for data-URLs
 
-    Args:
-        shape (tuple(int, int)): 2D shape of data to return.
-        want_mask (bool, optional): Whether test data should be masked or not, default ``False``.
+    Example
+    -------
+    >>> with fsspec.open("data:,Hello%2C%20World%21") as f:
+    ...     print(f.read())
+    b"Hello, World!"
 
-    Return:
-        Tuple of 3 arrays: ``x``, ``y``, ``z`` test data, ``z`` will be masked if
-        ``want_mask=True``.
+    See https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/Data_URLs
     """
-    ny, nx = shape
-    x = np.arange(nx, dtype=np.float64)
-    y = np.arange(ny, dtype=np.float64)
-    x, y = np.meshgrid(x, y)
 
-    xscale = nx - 1.0
-    yscale = ny - 1.0
+    protocol = "data"
 
-    # z is sum of 2D gaussians.
-    amp = np.asarray([1.0, -1.0, 0.8, -0.9, 0.7])
-    mid = np.asarray([[0.4, 0.2], [0.3, 0.8], [0.9, 0.75], [0.7, 0.3], [0.05, 0.7]])
-    width = np.asarray([0.4, 0.2, 0.2, 0.2, 0.1])
+    def __init__(self, **kwargs):
+        """No parameters for this filesystem"""
+        super().__init__(**kwargs)
 
-    z = np.zeros_like(x)
-    for i in range(len(amp)):
-        z += amp[i]*np.exp(-((x/xscale - mid[i, 0])**2 + (y/yscale - mid[i, 1])**2) / width[i]**2)
+    def cat_file(self, path, start=None, end=None, **kwargs):
+        pref, data = path.split(",", 1)
+        if pref.endswith("base64"):
+            return base64.b64decode(data)[start:end]
+        return unquote(data).encode()[start:end]
 
-    if want_mask:
-        mask = np.logical_or(
-            ((x/xscale - 1.0)**2 / 0.2 + (y/yscale - 0.0)**2 / 0.1) < 1.0,
-            ((x/xscale - 0.2)**2 / 0.02 + (y/yscale - 0.45)**2 / 0.08) < 1.0,
-        )
-        z = np.ma.array(z, mask=mask)  # type: ignore[no-untyped-call]
+    def info(self, path, **kwargs):
+        pref, name = path.split(",", 1)
+        data = self.cat_file(path)
+        mime = pref.split(":", 1)[1].split(";", 1)[0]
+        return {"name": name, "size": len(data), "type": "file", "mimetype": mime}
 
-    return x, y, z
+    def _open(
+        self,
+        path,
+        mode="rb",
+        block_size=None,
+        autocommit=True,
+        cache_options=None,
+        **kwargs,
+    ):
+        if "r" not in mode:
+            raise ValueError("Read only filesystem")
+        return io.BytesIO(self.cat_file(path))
 
+    @staticmethod
+    def encode(data: bytes, mime: Optional[str] = None):
+        """Format the given data into data-URL syntax
 
-def random(
-    shape: tuple[int, int], seed: int = 2187, mask_fraction: float = 0.0,
-) -> tuple[CoordinateArray, CoordinateArray, CoordinateArray | np.ma.MaskedArray[Any, Any]]:
-    """Return random test data in the range 0 to 1.
-
-    Args:
-        shape (tuple(int, int)): 2D shape of data to return.
-        seed (int, optional): Seed for random number generator, default 2187.
-        mask_fraction (float, optional): Fraction of elements to mask, default 0.
-
-    Return:
-        Tuple of 3 arrays: ``x``, ``y``, ``z`` test data, ``z`` will be masked if
-        ``mask_fraction`` is greater than zero.
-    """
-    ny, nx = shape
-    x = np.arange(nx, dtype=np.float64)
-    y = np.arange(ny, dtype=np.float64)
-    x, y = np.meshgrid(x, y)
-
-    rng = np.random.default_rng(seed)
-    z = rng.uniform(size=shape)
-
-    if mask_fraction > 0.0:
-        mask_fraction = min(mask_fraction, 0.99)
-        mask = rng.uniform(size=shape) < mask_fraction
-        z = np.ma.array(z, mask=mask)  # type: ignore[no-untyped-call]
-
-    return x, y, z
+        This version always base64 encodes, even when the data is ascii/url-safe.
+        """
+        return f"data:{mime or ''};base64,{base64.b64encode(data).decode()}"
