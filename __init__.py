@@ -1,285 +1,573 @@
+"""
+Cycler
+======
+
+Cycling through combinations of values, producing dictionaries.
+
+You can add cyclers::
+
+    from cycler import cycler
+    cc = (cycler(color=list('rgb')) +
+          cycler(linestyle=['-', '--', '-.']))
+    for d in cc:
+        print(d)
+
+Results in::
+
+    {'color': 'r', 'linestyle': '-'}
+    {'color': 'g', 'linestyle': '--'}
+    {'color': 'b', 'linestyle': '-.'}
+
+
+You can multiply cyclers::
+
+    from cycler import cycler
+    cc = (cycler(color=list('rgb')) *
+          cycler(linestyle=['-', '--', '-.']))
+    for d in cc:
+        print(d)
+
+Results in::
+
+    {'color': 'r', 'linestyle': '-'}
+    {'color': 'r', 'linestyle': '--'}
+    {'color': 'r', 'linestyle': '-.'}
+    {'color': 'g', 'linestyle': '-'}
+    {'color': 'g', 'linestyle': '--'}
+    {'color': 'g', 'linestyle': '-.'}
+    {'color': 'b', 'linestyle': '-'}
+    {'color': 'b', 'linestyle': '--'}
+    {'color': 'b', 'linestyle': '-.'}
+"""
+
+
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Hashable, Iterable, Generator
+import copy
+from functools import reduce
+from itertools import product, cycle
+from operator import mul, add
+# Dict, List, Union required for runtime cast calls
+from typing import TypeVar, Generic, Callable, Union, Dict, List, Any, overload, cast
 
-import numpy as np
+__version__ = "0.12.1"
 
-from contourpy._contourpy import (
-    ContourGenerator,
-    FillType,
-    LineType,
-    Mpl2005ContourGenerator,
-    Mpl2014ContourGenerator,
-    SerialContourGenerator,
-    ThreadedContourGenerator,
-    ZInterp,
-    max_threads,
-)
-from contourpy._version import __version__
-from contourpy.chunk import calc_chunk_sizes
-from contourpy.convert import (
-    convert_filled,
-    convert_lines,
-    convert_multi_filled,
-    convert_multi_lines,
-)
-from contourpy.dechunk import (
-    dechunk_filled,
-    dechunk_lines,
-    dechunk_multi_filled,
-    dechunk_multi_lines,
-)
-from contourpy.enum_util import as_fill_type, as_line_type, as_z_interp
-
-if TYPE_CHECKING:
-    from typing import Any
-
-    from numpy.typing import ArrayLike
-
-    from ._contourpy import CoordinateArray, MaskArray
-
-__all__ = [
-    "__version__",
-    "contour_generator",
-    "convert_filled",
-    "convert_lines",
-    "convert_multi_filled",
-    "convert_multi_lines",
-    "dechunk_filled",
-    "dechunk_lines",
-    "dechunk_multi_filled",
-    "dechunk_multi_lines",
-    "max_threads",
-    "FillType",
-    "LineType",
-    "ContourGenerator",
-    "Mpl2005ContourGenerator",
-    "Mpl2014ContourGenerator",
-    "SerialContourGenerator",
-    "ThreadedContourGenerator",
-    "ZInterp",
-]
+K = TypeVar("K", bound=Hashable)
+L = TypeVar("L", bound=Hashable)
+V = TypeVar("V")
+U = TypeVar("U")
 
 
-# Simple mapping of algorithm name to class name.
-_class_lookup: dict[str, type[ContourGenerator]] = {
-    "mpl2005": Mpl2005ContourGenerator,
-    "mpl2014": Mpl2014ContourGenerator,
-    "serial": SerialContourGenerator,
-    "threaded": ThreadedContourGenerator,
-}
-
-
-def _remove_z_mask(
-    z: ArrayLike | np.ma.MaskedArray[Any, Any] | None,
-) -> tuple[CoordinateArray, MaskArray | None]:
-    # Preserve mask if present.
-    z_array = np.ma.asarray(z, dtype=np.float64)  # type: ignore[no-untyped-call]
-    z_masked = np.ma.masked_invalid(z_array, copy=False)  # type: ignore[no-untyped-call]
-
-    if np.ma.is_masked(z_masked):
-        mask = np.ma.getmask(z_masked)
-    else:
-        mask = None
-
-    return np.ma.getdata(z_masked), mask  # type: ignore[no-untyped-call]
-
-
-def contour_generator(
-    x: ArrayLike | None = None,
-    y: ArrayLike | None = None,
-    z: ArrayLike | np.ma.MaskedArray[Any, Any] | None = None,
-    *,
-    name: str = "serial",
-    corner_mask: bool | None = None,
-    line_type: LineType | str | None = None,
-    fill_type: FillType | str | None = None,
-    chunk_size: int | tuple[int, int] | None = None,
-    chunk_count: int | tuple[int, int] | None = None,
-    total_chunk_count: int | None = None,
-    quad_as_tri: bool = False,
-    z_interp: ZInterp | str | None = ZInterp.Linear,
-    thread_count: int = 0,
-) -> ContourGenerator:
-    """Create and return a :class:`~.ContourGenerator` object.
-
-    The class and properties of the returned :class:`~.ContourGenerator` are determined by the
-    function arguments, with sensible defaults.
-
-    Args:
-        x (array-like of shape (ny, nx) or (nx,), optional): The x-coordinates of the ``z`` values.
-            May be 2D with the same shape as ``z.shape``, or 1D with length ``nx = z.shape[1]``.
-            If not specified are assumed to be ``np.arange(nx)``. Must be ordered monotonically.
-        y (array-like of shape (ny, nx) or (ny,), optional): The y-coordinates of the ``z`` values.
-            May be 2D with the same shape as ``z.shape``, or 1D with length ``ny = z.shape[0]``.
-            If not specified are assumed to be ``np.arange(ny)``. Must be ordered monotonically.
-        z (array-like of shape (ny, nx), may be a masked array): The 2D gridded values to calculate
-            the contours of.  May be a masked array, and any invalid values (``np.inf`` or
-            ``np.nan``) will also be masked out.
-        name (str): Algorithm name, one of ``"serial"``, ``"threaded"``, ``"mpl2005"`` or
-            ``"mpl2014"``, default ``"serial"``.
-        corner_mask (bool, optional): Enable/disable corner masking, which only has an effect if
-            ``z`` is a masked array. If ``False``, any quad touching a masked point is masked out.
-            If ``True``, only the triangular corners of quads nearest these points are always masked
-            out, other triangular corners comprising three unmasked points are contoured as usual.
-            If not specified, uses the default provided by the algorithm ``name``.
-        line_type (LineType or str, optional): The format of contour line data returned from calls
-            to :meth:`~.ContourGenerator.lines`, specified either as a :class:`~.LineType` or its
-            string equivalent such as ``"SeparateCode"``.
-            If not specified, uses the default provided by the algorithm ``name``.
-            The relationship between the :class:`~.LineType` enum and the data format returned from
-            :meth:`~.ContourGenerator.lines` is explained at :ref:`line_type`.
-        fill_type (FillType or str, optional): The format of filled contour data returned from calls
-            to :meth:`~.ContourGenerator.filled`, specified either as a :class:`~.FillType` or its
-            string equivalent such as ``"OuterOffset"``.
-            If not specified, uses the default provided by the algorithm ``name``.
-            The relationship between the :class:`~.FillType` enum and the data format returned from
-            :meth:`~.ContourGenerator.filled` is explained at :ref:`fill_type`.
-        chunk_size (int or tuple(int, int), optional): Chunk size in (y, x) directions, or the same
-            size in both directions if only one value is specified.
-        chunk_count (int or tuple(int, int), optional): Chunk count in (y, x) directions, or the
-            same count in both directions if only one value is specified.
-        total_chunk_count (int, optional): Total number of chunks.
-        quad_as_tri (bool): Enable/disable treating quads as 4 triangles, default ``False``.
-            If ``False``, a contour line within a quad is a straight line between points on two of
-            its edges. If ``True``, each full quad is divided into 4 triangles using a virtual point
-            at the centre (mean x, y of the corner points) and a contour line is piecewise linear
-            within those triangles. Corner-masked triangles are not affected by this setting, only
-            full unmasked quads.
-        z_interp (ZInterp or str, optional): How to interpolate ``z`` values when determining where
-            contour lines intersect the edges of quads and the ``z`` values of the central points of
-            quads, specified either as a :class:`~contourpy.ZInterp` or its string equivalent such
-            as ``"Log"``. Default is ``ZInterp.Linear``.
-        thread_count (int): Number of threads to use for contour calculation, default 0. Threads can
-            only be used with an algorithm ``name`` that supports threads (currently only
-            ``name="threaded"``) and there must be at least the same number of chunks as threads.
-            If ``thread_count=0`` and ``name="threaded"`` then it uses the maximum number of threads
-            as determined by the C++11 call ``std::thread::hardware_concurrency()``. If ``name`` is
-            something other than ``"threaded"`` then the ``thread_count`` will be set to ``1``.
-
-    Return:
-        :class:`~.ContourGenerator`.
-
-    Note:
-        A maximum of one of ``chunk_size``, ``chunk_count`` and ``total_chunk_count`` may be
-        specified.
-
-    Warning:
-        The ``name="mpl2005"`` algorithm does not implement chunking for contour lines.
+def _process_keys(
+    left: Cycler[K, V] | Iterable[dict[K, V]],
+    right: Cycler[K, V] | Iterable[dict[K, V]] | None,
+) -> set[K]:
     """
-    x = np.asarray(x, dtype=np.float64)
-    y = np.asarray(y, dtype=np.float64)
-    z, mask = _remove_z_mask(z)
+    Helper function to compose cycler keys.
 
-    # Check arguments: z.
-    if z.ndim != 2:
-        raise TypeError(f"Input z must be 2D, not {z.ndim}D")
+    Parameters
+    ----------
+    left, right : iterable of dictionaries or None
+        The cyclers to be composed.
 
-    if z.shape[0] < 2 or z.shape[1] < 2:
-        raise TypeError(f"Input z must be at least a (2, 2) shaped array, but has shape {z.shape}")
+    Returns
+    -------
+    keys : set
+        The keys in the composition of the two cyclers.
+    """
+    l_peek: dict[K, V] = next(iter(left)) if left != [] else {}
+    r_peek: dict[K, V] = next(iter(right)) if right is not None else {}
+    l_key: set[K] = set(l_peek.keys())
+    r_key: set[K] = set(r_peek.keys())
+    if l_key & r_key:
+        raise ValueError("Can not compose overlapping cycles")
+    return l_key | r_key
 
-    ny, nx = z.shape
 
-    # Check arguments: x and y.
-    if x.ndim != y.ndim:
-        raise TypeError(f"Number of dimensions of x ({x.ndim}) and y ({y.ndim}) do not match")
+def concat(left: Cycler[K, V], right: Cycler[K, U]) -> Cycler[K, V | U]:
+    r"""
+    Concatenate `Cycler`\s, as if chained using `itertools.chain`.
 
-    if x.ndim == 0:
-        x = np.arange(nx, dtype=np.float64)
-        y = np.arange(ny, dtype=np.float64)
-        x, y = np.meshgrid(x, y)
-    elif x.ndim == 1:
-        if len(x) != nx:
-            raise TypeError(f"Length of x ({len(x)}) must match number of columns in z ({nx})")
-        if len(y) != ny:
-            raise TypeError(f"Length of y ({len(y)}) must match number of rows in z ({ny})")
-        x, y = np.meshgrid(x, y)
-    elif x.ndim == 2:
-        if x.shape != z.shape:
-            raise TypeError(f"Shapes of x {x.shape} and z {z.shape} do not match")
-        if y.shape != z.shape:
-            raise TypeError(f"Shapes of y {y.shape} and z {z.shape} do not match")
-    else:
-        raise TypeError(f"Inputs x and y must be None, 1D or 2D, not {x.ndim}D")
+    The keys must match exactly.
 
-    # Check mask shape just in case.
-    if mask is not None and mask.shape != z.shape:
-        raise ValueError("If mask is set it must be a 2D array with the same shape as z")
+    Examples
+    --------
+    >>> num = cycler('a', range(3))
+    >>> let = cycler('a', 'abc')
+    >>> num.concat(let)
+    cycler('a', [0, 1, 2, 'a', 'b', 'c'])
 
-    # Check arguments: name.
-    if name not in _class_lookup:
-        raise ValueError(f"Unrecognised contour generator name: {name}")
+    Returns
+    -------
+    `Cycler`
+        The concatenated cycler.
+    """
+    if left.keys != right.keys:
+        raise ValueError(
+            "Keys do not match:\n"
+            "\tIntersection: {both!r}\n"
+            "\tDisjoint: {just_one!r}".format(
+                both=left.keys & right.keys, just_one=left.keys ^ right.keys
+            )
+        )
+    _l = cast(Dict[K, List[Union[V, U]]], left.by_key())
+    _r = cast(Dict[K, List[Union[V, U]]], right.by_key())
+    return reduce(add, (_cycler(k, _l[k] + _r[k]) for k in left.keys))
 
-    # Check arguments: chunk_size, chunk_count and total_chunk_count.
-    y_chunk_size, x_chunk_size = calc_chunk_sizes(
-        chunk_size, chunk_count, total_chunk_count, ny, nx)
 
-    cls = _class_lookup[name]
+class Cycler(Generic[K, V]):
+    """
+    Composable cycles.
 
-    # Check arguments: corner_mask.
-    if corner_mask is None:
-        # Set it to default, which is True if the algorithm supports it.
-        corner_mask = cls.supports_corner_mask()
-    elif corner_mask and not cls.supports_corner_mask():
-        raise ValueError(f"{name} contour generator does not support corner_mask=True")
+    This class has compositions methods:
 
-    # Check arguments: line_type.
-    if line_type is None:
-        line_type = cls.default_line_type
-    else:
-        line_type = as_line_type(line_type)
+    ``+``
+      for 'inner' products (zip)
 
-    if not cls.supports_line_type(line_type):
-        raise ValueError(f"{name} contour generator does not support line_type {line_type}")
+    ``+=``
+      in-place ``+``
 
-    # Check arguments: fill_type.
-    if fill_type is None:
-        fill_type = cls.default_fill_type
-    else:
-        fill_type = as_fill_type(fill_type)
+    ``*``
+      for outer products (`itertools.product`) and integer multiplication
 
-    if not cls.supports_fill_type(fill_type):
-        raise ValueError(f"{name} contour generator does not support fill_type {fill_type}")
+    ``*=``
+      in-place ``*``
 
-    # Check arguments: quad_as_tri.
-    if quad_as_tri and not cls.supports_quad_as_tri():
-        raise ValueError(f"{name} contour generator does not support quad_as_tri=True")
+    and supports basic slicing via ``[]``.
 
-    # Check arguments: z_interp.
-    if z_interp is None:
-        z_interp = ZInterp.Linear
-    else:
-        z_interp = as_z_interp(z_interp)
+    Parameters
+    ----------
+    left, right : Cycler or None
+        The 'left' and 'right' cyclers.
+    op : func or None
+        Function which composes the 'left' and 'right' cyclers.
+    """
 
-    if z_interp != ZInterp.Linear and not cls.supports_z_interp():
-        raise ValueError(f"{name} contour generator does not support z_interp {z_interp}")
+    def __call__(self):
+        return cycle(self)
 
-    # Check arguments: thread_count.
-    if thread_count not in (0, 1) and not cls.supports_threads():
-        raise ValueError(f"{name} contour generator does not support thread_count {thread_count}")
+    def __init__(
+        self,
+        left: Cycler[K, V] | Iterable[dict[K, V]] | None,
+        right: Cycler[K, V] | None = None,
+        op: Any = None,
+    ):
+        """
+        Semi-private init.
 
-    # Prepare args and kwargs for contour generator constructor.
-    args = [x, y, z, mask]
-    kwargs: dict[str, int | bool | LineType | FillType | ZInterp] = {
-        "x_chunk_size": x_chunk_size,
-        "y_chunk_size": y_chunk_size,
-    }
+        Do not use this directly, use `cycler` function instead.
+        """
+        if isinstance(left, Cycler):
+            self._left: Cycler[K, V] | list[dict[K, V]] = Cycler(
+                left._left, left._right, left._op
+            )
+        elif left is not None:
+            # Need to copy the dictionary or else that will be a residual
+            # mutable that could lead to strange errors
+            self._left = [copy.copy(v) for v in left]
+        else:
+            self._left = []
 
-    if name not in ("mpl2005", "mpl2014"):
-        kwargs["line_type"] = line_type
-        kwargs["fill_type"] = fill_type
+        if isinstance(right, Cycler):
+            self._right: Cycler[K, V] | None = Cycler(
+                right._left, right._right, right._op
+            )
+        else:
+            self._right = None
 
-    if cls.supports_corner_mask():
-        kwargs["corner_mask"] = corner_mask
+        self._keys: set[K] = _process_keys(self._left, self._right)
+        self._op: Any = op
 
-    if cls.supports_quad_as_tri():
-        kwargs["quad_as_tri"] = quad_as_tri
+    def __contains__(self, k):
+        return k in self._keys
 
-    if cls.supports_z_interp():
-        kwargs["z_interp"] = z_interp
+    @property
+    def keys(self) -> set[K]:
+        """The keys this Cycler knows about."""
+        return set(self._keys)
 
-    if cls.supports_threads():
-        kwargs["thread_count"] = thread_count
+    def change_key(self, old: K, new: K) -> None:
+        """
+        Change a key in this cycler to a new name.
+        Modification is performed in-place.
 
-    # Create contour generator.
-    return cls(*args, **kwargs)
+        Does nothing if the old key is the same as the new key.
+        Raises a ValueError if the new key is already a key.
+        Raises a KeyError if the old key isn't a key.
+        """
+        if old == new:
+            return
+        if new in self._keys:
+            raise ValueError(
+                f"Can't replace {old} with {new}, {new} is already a key"
+            )
+        if old not in self._keys:
+            raise KeyError(
+                f"Can't replace {old} with {new}, {old} is not a key"
+            )
+
+        self._keys.remove(old)
+        self._keys.add(new)
+
+        if self._right is not None and old in self._right.keys:
+            self._right.change_key(old, new)
+
+        # self._left should always be non-None
+        # if self._keys is non-empty.
+        elif isinstance(self._left, Cycler):
+            self._left.change_key(old, new)
+        else:
+            # It should be completely safe at this point to
+            # assume that the old key can be found in each
+            # iteration.
+            self._left = [{new: entry[old]} for entry in self._left]
+
+    @classmethod
+    def _from_iter(cls, label: K, itr: Iterable[V]) -> Cycler[K, V]:
+        """
+        Class method to create 'base' Cycler objects
+        that do not have a 'right' or 'op' and for which
+        the 'left' object is not another Cycler.
+
+        Parameters
+        ----------
+        label : hashable
+            The property key.
+
+        itr : iterable
+            Finite length iterable of the property values.
+
+        Returns
+        -------
+        `Cycler`
+            New 'base' cycler.
+        """
+        ret: Cycler[K, V] = cls(None)
+        ret._left = list({label: v} for v in itr)
+        ret._keys = {label}
+        return ret
+
+    def __getitem__(self, key: slice) -> Cycler[K, V]:
+        # TODO : maybe add numpy style fancy slicing
+        if isinstance(key, slice):
+            trans = self.by_key()
+            return reduce(add, (_cycler(k, v[key]) for k, v in trans.items()))
+        else:
+            raise ValueError("Can only use slices with Cycler.__getitem__")
+
+    def __iter__(self) -> Generator[dict[K, V], None, None]:
+        if self._right is None:
+            for left in self._left:
+                yield dict(left)
+        else:
+            if self._op is None:
+                raise TypeError(
+                    "Operation cannot be None when both left and right are defined"
+                )
+            for a, b in self._op(self._left, self._right):
+                out = {}
+                out.update(a)
+                out.update(b)
+                yield out
+
+    def __add__(self, other: Cycler[L, U]) -> Cycler[K | L, V | U]:
+        """
+        Pair-wise combine two equal length cyclers (zip).
+
+        Parameters
+        ----------
+        other : Cycler
+        """
+        if len(self) != len(other):
+            raise ValueError(
+                f"Can only add equal length cycles, not {len(self)} and {len(other)}"
+            )
+        return Cycler(
+            cast(Cycler[Union[K, L], Union[V, U]], self),
+            cast(Cycler[Union[K, L], Union[V, U]], other),
+            zip
+        )
+
+    @overload
+    def __mul__(self, other: Cycler[L, U]) -> Cycler[K | L, V | U]:
+        ...
+
+    @overload
+    def __mul__(self, other: int) -> Cycler[K, V]:
+        ...
+
+    def __mul__(self, other):
+        """
+        Outer product of two cyclers (`itertools.product`) or integer
+        multiplication.
+
+        Parameters
+        ----------
+        other : Cycler or int
+        """
+        if isinstance(other, Cycler):
+            return Cycler(
+                cast(Cycler[Union[K, L], Union[V, U]], self),
+                cast(Cycler[Union[K, L], Union[V, U]], other),
+                product
+            )
+        elif isinstance(other, int):
+            trans = self.by_key()
+            return reduce(
+                add, (_cycler(k, v * other) for k, v in trans.items())
+            )
+        else:
+            return NotImplemented
+
+    @overload
+    def __rmul__(self, other: Cycler[L, U]) -> Cycler[K | L, V | U]:
+        ...
+
+    @overload
+    def __rmul__(self, other: int) -> Cycler[K, V]:
+        ...
+
+    def __rmul__(self, other):
+        return self * other
+
+    def __len__(self) -> int:
+        op_dict: dict[Callable, Callable[[int, int], int]] = {zip: min, product: mul}
+        if self._right is None:
+            return len(self._left)
+        l_len = len(self._left)
+        r_len = len(self._right)
+        return op_dict[self._op](l_len, r_len)
+
+    # iadd and imul do not exapand the the type as the returns must be consistent with
+    # self, thus they flag as inconsistent with add/mul
+    def __iadd__(self, other: Cycler[K, V]) -> Cycler[K, V]:  # type: ignore[misc]
+        """
+        In-place pair-wise combine two equal length cyclers (zip).
+
+        Parameters
+        ----------
+        other : Cycler
+        """
+        if not isinstance(other, Cycler):
+            raise TypeError("Cannot += with a non-Cycler object")
+        # True shallow copy of self is fine since this is in-place
+        old_self = copy.copy(self)
+        self._keys = _process_keys(old_self, other)
+        self._left = old_self
+        self._op = zip
+        self._right = Cycler(other._left, other._right, other._op)
+        return self
+
+    def __imul__(self, other: Cycler[K, V] | int) -> Cycler[K, V]:  # type: ignore[misc]
+        """
+        In-place outer product of two cyclers (`itertools.product`).
+
+        Parameters
+        ----------
+        other : Cycler
+        """
+        if not isinstance(other, Cycler):
+            raise TypeError("Cannot *= with a non-Cycler object")
+        # True shallow copy of self is fine since this is in-place
+        old_self = copy.copy(self)
+        self._keys = _process_keys(old_self, other)
+        self._left = old_self
+        self._op = product
+        self._right = Cycler(other._left, other._right, other._op)
+        return self
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Cycler):
+            return False
+        if len(self) != len(other):
+            return False
+        if self.keys ^ other.keys:
+            return False
+        return all(a == b for a, b in zip(self, other))
+
+    __hash__ = None  # type: ignore
+
+    def __repr__(self) -> str:
+        op_map = {zip: "+", product: "*"}
+        if self._right is None:
+            lab = self.keys.pop()
+            itr = list(v[lab] for v in self)
+            return f"cycler({lab!r}, {itr!r})"
+        else:
+            op = op_map.get(self._op, "?")
+            msg = "({left!r} {op} {right!r})"
+            return msg.format(left=self._left, op=op, right=self._right)
+
+    def _repr_html_(self) -> str:
+        # an table showing the value of each key through a full cycle
+        output = "<table>"
+        sorted_keys = sorted(self.keys, key=repr)
+        for key in sorted_keys:
+            output += f"<th>{key!r}</th>"
+        for d in iter(self):
+            output += "<tr>"
+            for k in sorted_keys:
+                output += f"<td>{d[k]!r}</td>"
+            output += "</tr>"
+        output += "</table>"
+        return output
+
+    def by_key(self) -> dict[K, list[V]]:
+        """
+        Values by key.
+
+        This returns the transposed values of the cycler.  Iterating
+        over a `Cycler` yields dicts with a single value for each key,
+        this method returns a `dict` of `list` which are the values
+        for the given key.
+
+        The returned value can be used to create an equivalent `Cycler`
+        using only `+`.
+
+        Returns
+        -------
+        transpose : dict
+            dict of lists of the values for each key.
+        """
+
+        # TODO : sort out if this is a bottle neck, if there is a better way
+        # and if we care.
+
+        keys = self.keys
+        out: dict[K, list[V]] = {k: list() for k in keys}
+
+        for d in self:
+            for k in keys:
+                out[k].append(d[k])
+        return out
+
+    # for back compatibility
+    _transpose = by_key
+
+    def simplify(self) -> Cycler[K, V]:
+        """
+        Simplify the cycler into a sum (but no products) of cyclers.
+
+        Returns
+        -------
+        simple : Cycler
+        """
+        # TODO: sort out if it is worth the effort to make sure this is
+        # balanced.  Currently it is is
+        # (((a + b) + c) + d) vs
+        # ((a + b) + (c + d))
+        # I would believe that there is some performance implications
+        trans = self.by_key()
+        return reduce(add, (_cycler(k, v) for k, v in trans.items()))
+
+    concat = concat
+
+
+@overload
+def cycler(arg: Cycler[K, V]) -> Cycler[K, V]:
+    ...
+
+
+@overload
+def cycler(**kwargs: Iterable[V]) -> Cycler[str, V]:
+    ...
+
+
+@overload
+def cycler(label: K, itr: Iterable[V]) -> Cycler[K, V]:
+    ...
+
+
+def cycler(*args, **kwargs):
+    """
+    Create a new `Cycler` object from a single positional argument,
+    a pair of positional arguments, or the combination of keyword arguments.
+
+    cycler(arg)
+    cycler(label1=itr1[, label2=iter2[, ...]])
+    cycler(label, itr)
+
+    Form 1 simply copies a given `Cycler` object.
+
+    Form 2 composes a `Cycler` as an inner product of the
+    pairs of keyword arguments. In other words, all of the
+    iterables are cycled simultaneously, as if through zip().
+
+    Form 3 creates a `Cycler` from a label and an iterable.
+    This is useful for when the label cannot be a keyword argument
+    (e.g., an integer or a name that has a space in it).
+
+    Parameters
+    ----------
+    arg : Cycler
+        Copy constructor for Cycler (does a shallow copy of iterables).
+    label : name
+        The property key. In the 2-arg form of the function,
+        the label can be any hashable object. In the keyword argument
+        form of the function, it must be a valid python identifier.
+    itr : iterable
+        Finite length iterable of the property values.
+        Can be a single-property `Cycler` that would
+        be like a key change, but as a shallow copy.
+
+    Returns
+    -------
+    cycler : Cycler
+        New `Cycler` for the given property
+
+    """
+    if args and kwargs:
+        raise TypeError(
+            "cycler() can only accept positional OR keyword arguments -- not both."
+        )
+
+    if len(args) == 1:
+        if not isinstance(args[0], Cycler):
+            raise TypeError(
+                "If only one positional argument given, it must "
+                "be a Cycler instance."
+            )
+        return Cycler(args[0])
+    elif len(args) == 2:
+        return _cycler(*args)
+    elif len(args) > 2:
+        raise TypeError(
+            "Only a single Cycler can be accepted as the lone "
+            "positional argument. Use keyword arguments instead."
+        )
+
+    if kwargs:
+        return reduce(add, (_cycler(k, v) for k, v in kwargs.items()))
+
+    raise TypeError("Must have at least a positional OR keyword arguments")
+
+
+def _cycler(label: K, itr: Iterable[V]) -> Cycler[K, V]:
+    """
+    Create a new `Cycler` object from a property name and iterable of values.
+
+    Parameters
+    ----------
+    label : hashable
+        The property key.
+    itr : iterable
+        Finite length iterable of the property values.
+
+    Returns
+    -------
+    cycler : Cycler
+        New `Cycler` for the given property
+    """
+    if isinstance(itr, Cycler):
+        keys = itr.keys
+        if len(keys) != 1:
+            msg = "Can not create Cycler from a multi-property Cycler"
+            raise ValueError(msg)
+
+        lab = keys.pop()
+        # Doesn't need to be a new list because
+        # _from_iter() will be creating that new list anyway.
+        itr = (v[lab] for v in itr)
+
+    return Cycler._from_iter(label, itr)
