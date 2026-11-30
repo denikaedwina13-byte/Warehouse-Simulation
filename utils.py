@@ -1,671 +1,766 @@
-"""Implementation of utility functions that can be applied to spaces.
+import enum
+import json
+import os
+import re
+import typing as t
+from collections import abc
+from collections import deque
+from random import choice
+from random import randrange
+from threading import Lock
+from types import CodeType
+from urllib.parse import quote_from_bytes
 
-These functions mostly take care of flattening and unflattening elements of spaces
- to facilitate their usage in learning code.
-"""
+import markupsafe
 
-from __future__ import annotations
+if t.TYPE_CHECKING:
+    import typing_extensions as te
 
-import operator as op
-from functools import reduce, singledispatch
-from typing import Any, TypeVar, Union
+F = t.TypeVar("F", bound=t.Callable[..., t.Any])
 
-import numpy as np
-from numpy.typing import NDArray
 
-import gymnasium as gym
-from gymnasium.spaces import (
-    Box,
-    Dict,
-    Discrete,
-    Graph,
-    GraphInstance,
-    MultiBinary,
-    MultiDiscrete,
-    OneOf,
-    Sequence,
-    Space,
-    Text,
-    Tuple,
+class _MissingType:
+    def __repr__(self) -> str:
+        return "missing"
+
+    def __reduce__(self) -> str:
+        return "missing"
+
+
+missing: t.Any = _MissingType()
+"""Special singleton representing missing values for the runtime."""
+
+internal_code: t.MutableSet[CodeType] = set()
+
+concat = "".join
+
+
+def pass_context(f: F) -> F:
+    """Pass the :class:`~jinja2.runtime.Context` as the first argument
+    to the decorated function when called while rendering a template.
+
+    Can be used on functions, filters, and tests.
+
+    If only ``Context.eval_context`` is needed, use
+    :func:`pass_eval_context`. If only ``Context.environment`` is
+    needed, use :func:`pass_environment`.
+
+    .. versionadded:: 3.0.0
+        Replaces ``contextfunction`` and ``contextfilter``.
+    """
+    f.jinja_pass_arg = _PassArg.context  # type: ignore
+    return f
+
+
+def pass_eval_context(f: F) -> F:
+    """Pass the :class:`~jinja2.nodes.EvalContext` as the first argument
+    to the decorated function when called while rendering a template.
+    See :ref:`eval-context`.
+
+    Can be used on functions, filters, and tests.
+
+    If only ``EvalContext.environment`` is needed, use
+    :func:`pass_environment`.
+
+    .. versionadded:: 3.0.0
+        Replaces ``evalcontextfunction`` and ``evalcontextfilter``.
+    """
+    f.jinja_pass_arg = _PassArg.eval_context  # type: ignore
+    return f
+
+
+def pass_environment(f: F) -> F:
+    """Pass the :class:`~jinja2.Environment` as the first argument to
+    the decorated function when called while rendering a template.
+
+    Can be used on functions, filters, and tests.
+
+    .. versionadded:: 3.0.0
+        Replaces ``environmentfunction`` and ``environmentfilter``.
+    """
+    f.jinja_pass_arg = _PassArg.environment  # type: ignore
+    return f
+
+
+class _PassArg(enum.Enum):
+    context = enum.auto()
+    eval_context = enum.auto()
+    environment = enum.auto()
+
+    @classmethod
+    def from_obj(cls, obj: F) -> t.Optional["_PassArg"]:
+        if hasattr(obj, "jinja_pass_arg"):
+            return obj.jinja_pass_arg  # type: ignore
+
+        return None
+
+
+def internalcode(f: F) -> F:
+    """Marks the function as internally used"""
+    internal_code.add(f.__code__)
+    return f
+
+
+def is_undefined(obj: t.Any) -> bool:
+    """Check if the object passed is undefined.  This does nothing more than
+    performing an instance check against :class:`Undefined` but looks nicer.
+    This can be used for custom filters or tests that want to react to
+    undefined variables.  For example a custom default filter can look like
+    this::
+
+        def default(var, default=''):
+            if is_undefined(var):
+                return default
+            return var
+    """
+    from .runtime import Undefined
+
+    return isinstance(obj, Undefined)
+
+
+def consume(iterable: t.Iterable[t.Any]) -> None:
+    """Consumes an iterable without doing anything with it."""
+    for _ in iterable:
+        pass
+
+
+def clear_caches() -> None:
+    """Jinja keeps internal caches for environments and lexers.  These are
+    used so that Jinja doesn't have to recreate environments and lexers all
+    the time.  Normally you don't have to care about that but if you are
+    measuring memory consumption you may want to clean the caches.
+    """
+    from .environment import get_spontaneous_environment
+    from .lexer import _lexer_cache
+
+    get_spontaneous_environment.cache_clear()
+    _lexer_cache.clear()
+
+
+def import_string(import_name: str, silent: bool = False) -> t.Any:
+    """Imports an object based on a string.  This is useful if you want to
+    use import paths as endpoints or something similar.  An import path can
+    be specified either in dotted notation (``xml.sax.saxutils.escape``)
+    or with a colon as object delimiter (``xml.sax.saxutils:escape``).
+
+    If the `silent` is True the return value will be `None` if the import
+    fails.
+
+    :return: imported object
+    """
+    try:
+        if ":" in import_name:
+            module, obj = import_name.split(":", 1)
+        elif "." in import_name:
+            module, _, obj = import_name.rpartition(".")
+        else:
+            return __import__(import_name)
+        return getattr(__import__(module, None, None, [obj]), obj)
+    except (ImportError, AttributeError):
+        if not silent:
+            raise
+
+
+def open_if_exists(filename: str, mode: str = "rb") -> t.Optional[t.IO[t.Any]]:
+    """Returns a file descriptor for the filename if that file exists,
+    otherwise ``None``.
+    """
+    if not os.path.isfile(filename):
+        return None
+
+    return open(filename, mode)
+
+
+def object_type_repr(obj: t.Any) -> str:
+    """Returns the name of the object's type.  For some recognized
+    singletons the name of the object is returned instead. (For
+    example for `None` and `Ellipsis`).
+    """
+    if obj is None:
+        return "None"
+    elif obj is Ellipsis:
+        return "Ellipsis"
+
+    cls = type(obj)
+
+    if cls.__module__ == "builtins":
+        return f"{cls.__name__} object"
+
+    return f"{cls.__module__}.{cls.__name__} object"
+
+
+def pformat(obj: t.Any) -> str:
+    """Format an object using :func:`pprint.pformat`."""
+    from pprint import pformat
+
+    return pformat(obj)
+
+
+_http_re = re.compile(
+    r"""
+    ^
+    (
+        (https?://|www\.)  # scheme or www
+        (([\w%-]+\.)+)?  # subdomain
+        (
+            [a-z]{2,63}  # basic tld
+        |
+            xn--[\w%]{2,59}  # idna tld
+        )
+    |
+        ([\w%-]{2,63}\.)+  # basic domain
+        (com|net|int|edu|gov|org|info|mil)  # basic tld
+    |
+        (https?://)  # scheme
+        (
+            (([\d]{1,3})(\.[\d]{1,3}){3})  # IPv4
+        |
+            (\[([\da-f]{0,4}:){2}([\da-f]{0,4}:?){1,6}])  # IPv6
+        )
+    )
+    (?::[\d]{1,5})?  # port
+    (?:[/?#]\S*)?  # path, query, and fragment
+    $
+    """,
+    re.IGNORECASE | re.VERBOSE,
 )
-from gymnasium.spaces.discrete import IntType
+_email_re = re.compile(r"^\S+@\w[\w.-]*\.\w+$")
 
 
-@singledispatch
-def flatdim(space: Space[Any]) -> int:
-    """Return the number of dimensions a flattened equivalent of this space would have.
+def urlize(
+    text: str,
+    trim_url_limit: t.Optional[int] = None,
+    rel: t.Optional[str] = None,
+    target: t.Optional[str] = None,
+    extra_schemes: t.Optional[t.Iterable[str]] = None,
+) -> str:
+    """Convert URLs in text into clickable links.
 
-    Args:
-        space: The space to return the number of dimensions of the flattened spaces
+    This may not recognize links in some situations. Usually, a more
+    comprehensive formatter, such as a Markdown library, is a better
+    choice.
 
-    Returns:
-        The number of dimensions for the flattened spaces
+    Works on ``http://``, ``https://``, ``www.``, ``mailto:``, and email
+    addresses. Links with trailing punctuation (periods, commas, closing
+    parentheses) and leading punctuation (opening parentheses) are
+    recognized excluding the punctuation. Email addresses that include
+    header fields are not recognized (for example,
+    ``mailto:address@example.com?cc=copy@example.com``).
 
-    Raises:
-         NotImplementedError: if the space is not defined in :mod:`gym.spaces`.
-         ValueError: if the space cannot be flattened into a :class:`gymnasium.spaces.Box`
+    :param text: Original text containing URLs to link.
+    :param trim_url_limit: Shorten displayed URL values to this length.
+    :param target: Add the ``target`` attribute to links.
+    :param rel: Add the ``rel`` attribute to links.
+    :param extra_schemes: Recognize URLs that start with these schemes
+        in addition to the default behavior.
 
-    Example:
-        >>> from gymnasium.spaces import Dict, Discrete
-        >>> space = Dict({"position": Discrete(2), "velocity": Discrete(3)})
-        >>> flatdim(space)
-        5
+    .. versionchanged:: 3.0
+        The ``extra_schemes`` parameter was added.
+
+    .. versionchanged:: 3.0
+        Generate ``https://`` links for URLs without a scheme.
+
+    .. versionchanged:: 3.0
+        The parsing rules were updated. Recognize email addresses with
+        or without the ``mailto:`` scheme. Validate IP addresses. Ignore
+        parentheses and brackets in more cases.
     """
-    if space.is_np_flattenable is False:
-        raise ValueError(
-            f"{space} cannot be flattened to a numpy array, probably because it contains a `Graph` or `Sequence` subspace"
-        )
+    if trim_url_limit is not None:
 
-    raise NotImplementedError(f"Unknown space: `{space}`")
+        def trim_url(x: str) -> str:
+            if len(x) > trim_url_limit:
+                return f"{x[:trim_url_limit]}..."
 
+            return x
 
-@flatdim.register(Box)
-@flatdim.register(MultiBinary)
-def _flatdim_box_multibinary(space: Box | MultiBinary) -> int:
-    return reduce(op.mul, space.shape, 1)
-
-
-@flatdim.register(Discrete)
-def _flatdim_discrete(space: Discrete) -> int:
-    return int(space.n)
-
-
-@flatdim.register(MultiDiscrete)
-def _flatdim_multidiscrete(space: MultiDiscrete) -> int:
-    return int(np.sum(space.nvec))
-
-
-@flatdim.register(Tuple)
-def _flatdim_tuple(space: Tuple) -> int:
-    if space.is_np_flattenable:
-        return sum(flatdim(s) for s in space.spaces)
-    raise ValueError(
-        f"{space} cannot be flattened to a numpy array, probably because it contains a `Graph` or `Sequence` subspace"
-    )
-
-
-@flatdim.register(Dict)
-def _flatdim_dict(space: Dict) -> int:
-    if space.is_np_flattenable:
-        return sum(flatdim(s) for s in space.spaces.values())
-    raise ValueError(
-        f"{space} cannot be flattened to a numpy array, probably because it contains a `Graph` or `Sequence` subspace"
-    )
-
-
-@flatdim.register(Graph)
-def _flatdim_graph(space: Graph):
-    raise ValueError(
-        "Cannot get flattened size as the Graph Space in Gym has a dynamic size."
-    )
-
-
-@flatdim.register(Text)
-def _flatdim_text(space: Text) -> int:
-    return space.max_length
-
-
-@flatdim.register(OneOf)
-def _flatdim_oneof(space: OneOf) -> int:
-    return 1 + max(flatdim(s) for s in space.spaces)
-
-
-T = TypeVar("T")
-FlatType = Union[NDArray[Any], dict[str, Any], tuple[Any, ...], GraphInstance]
-
-
-@singledispatch
-def flatten(space: Space[T], x: T) -> FlatType:
-    """Flatten a data point from a space.
-
-    This is useful when e.g. points from spaces must be passed to a neural
-    network, which only understands flat arrays of floats.
-
-    Args:
-        space: The space that ``x`` is flattened by
-        x: The value to flatten
-
-    Returns:
-        The flattened datapoint
-
-            - For :class:`gymnasium.spaces.Box` and :class:`gymnasium.spaces.MultiBinary`, this is a flattened array
-            - For :class:`gymnasium.spaces.Discrete` and :class:`gymnasium.spaces.MultiDiscrete`, this is a flattened one-hot array of the sample
-            - For :class:`gymnasium.spaces.Tuple` and :class:`gymnasium.spaces.Dict`, this is a concatenated array the subspaces (does not support graph subspaces)
-            - For graph spaces, returns :class:`GraphInstance` where:
-                - :attr:`GraphInstance.nodes` are n x k arrays
-                - :attr:`GraphInstance.edges` are either:
-                    - m x k arrays
-                    - None
-                - :attr:`GraphInstance.edge_links` are either:
-                    - m x 2 arrays
-                    - None
-
-    Raises:
-        NotImplementedError: If the space is not defined in :mod:`gymnasium.spaces`.
-
-    Example:
-        >>> from gymnasium.spaces import Box, Discrete, Tuple
-        >>> space = Box(0, 1, shape=(3, 5))
-        >>> flatten(space, space.sample()).shape
-        (15,)
-        >>> space = Discrete(4)
-        >>> flatten(space, 2)
-        array([0, 0, 1, 0])
-        >>> space = Tuple((Box(0, 1, shape=(2,)), Box(0, 1, shape=(3,)), Discrete(3)))
-        >>> example = ((.5, .25), (1., 0., .2), 1)
-        >>> flatten(space, example)
-        array([0.5 , 0.25, 1.  , 0.  , 0.2 , 0.  , 1.  , 0.  ])
-    """
-    raise NotImplementedError(f"Unknown space: `{space}`")
-
-
-@flatten.register(Box)
-@flatten.register(MultiBinary)
-def _flatten_box_multibinary(space: Box | MultiBinary, x: NDArray[Any]) -> NDArray[Any]:
-    return np.asarray(x, dtype=space.dtype).flatten()
-
-
-@flatten.register(Discrete)
-def _flatten_discrete(space: Discrete, x: IntType) -> NDArray[IntType]:
-    onehot = np.zeros(space.n, dtype=space.dtype)
-    onehot[x - space.start] = 1
-    return onehot
-
-
-@flatten.register(MultiDiscrete)
-def _flatten_multidiscrete(
-    space: MultiDiscrete, x: NDArray[np.int64]
-) -> NDArray[np.int64]:
-    offsets = np.zeros((space.nvec.size + 1,), dtype=np.int32)
-    offsets[1:] = np.cumsum(space.nvec.flatten())
-
-    onehot = np.zeros((offsets[-1],), dtype=space.dtype)
-    onehot[offsets[:-1] + (x - space.start).flatten()] = 1
-    return onehot
-
-
-@flatten.register(Tuple)
-def _flatten_tuple(space: Tuple, x: tuple[Any, ...]) -> tuple[Any, ...] | NDArray[Any]:
-    if space.is_np_flattenable:
-        return np.concatenate(
-            [np.array(flatten(s, x_part)) for x_part, s in zip(x, space.spaces)]
-        )
-    return tuple(flatten(s, x_part) for x_part, s in zip(x, space.spaces))
-
-
-@flatten.register(Dict)
-def _flatten_dict(space: Dict, x: dict[str, Any]) -> dict[str, Any] | NDArray[Any]:
-    if space.is_np_flattenable:
-        return np.concatenate(
-            [np.array(flatten(s, x[key])) for key, s in space.spaces.items()]
-        )
-    return {key: flatten(s, x[key]) for key, s in space.spaces.items()}
-
-
-@flatten.register(Graph)
-def _flatten_graph(space: Graph, x: GraphInstance) -> GraphInstance:
-    """We're not using ``.unflatten()`` for :class:`Box` and :class:`Discrete` because a graph is not a homogeneous space, see `.flatten` docstring."""
-
-    def _graph_unflatten(
-        unflatten_space: Discrete | Box | None,
-        unflatten_x: NDArray[Any] | None,
-    ) -> NDArray[Any] | None:
-        ret = None
-        if unflatten_space is not None and unflatten_x is not None:
-            if isinstance(unflatten_space, Box):
-                ret = unflatten_x.reshape(unflatten_x.shape[0], -1)
-            else:
-                assert isinstance(unflatten_space, Discrete)
-                ret = np.zeros(
-                    (unflatten_x.shape[0], unflatten_space.n - unflatten_space.start),
-                    dtype=unflatten_space.dtype,
-                )
-                ret[
-                    np.arange(unflatten_x.shape[0]), unflatten_x - unflatten_space.start
-                ] = 1
-        return ret
-
-    nodes = _graph_unflatten(space.node_space, x.nodes)
-    assert nodes is not None
-    edges = _graph_unflatten(space.edge_space, x.edges)
-
-    return GraphInstance(nodes, edges, x.edge_links)
-
-
-@flatten.register(Text)
-def _flatten_text(space: Text, x: str) -> NDArray[np.int32]:
-    arr = np.full(
-        shape=(space.max_length,), fill_value=len(space.character_set), dtype=np.int32
-    )
-    for i, val in enumerate(x):
-        arr[i] = space.character_index(val)
-    return arr
-
-
-@flatten.register(Sequence)
-def _flatten_sequence(
-    space: Sequence, x: tuple[Any, ...] | Any
-) -> tuple[Any, ...] | Any:
-    if space.stack:
-        samples_iters = gym.vector.utils.iterate(space.stacked_feature_space, x)
-        flattened_samples = [
-            flatten(space.feature_space, sample) for sample in samples_iters
-        ]
-        flattened_space = flatten_space(space.feature_space)
-        out = gym.vector.utils.create_empty_array(
-            flattened_space, n=len(flattened_samples)
-        )
-        return gym.vector.utils.concatenate(flattened_space, flattened_samples, out)
     else:
-        return tuple(flatten(space.feature_space, item) for item in x)
+
+        def trim_url(x: str) -> str:
+            return x
+
+    words = re.split(r"(\s+)", str(markupsafe.escape(text)))
+    rel_attr = f' rel="{markupsafe.escape(rel)}"' if rel else ""
+    target_attr = f' target="{markupsafe.escape(target)}"' if target else ""
+
+    for i, word in enumerate(words):
+        head, middle, tail = "", word, ""
+        match = re.match(r"^([(<]|&lt;)+", middle)
+
+        if match:
+            head = match.group()
+            middle = middle[match.end() :]
+
+        # Unlike lead, which is anchored to the start of the string,
+        # need to check that the string ends with any of the characters
+        # before trying to match all of them, to avoid backtracking.
+        if middle.endswith((")", ">", ".", ",", "\n", "&gt;")):
+            match = re.search(r"([)>.,\n]|&gt;)+$", middle)
+
+            if match:
+                tail = match.group()
+                middle = middle[: match.start()]
+
+        # Prefer balancing parentheses in URLs instead of ignoring a
+        # trailing character.
+        for start_char, end_char in ("(", ")"), ("<", ">"), ("&lt;", "&gt;"):
+            start_count = middle.count(start_char)
+
+            if start_count <= middle.count(end_char):
+                # Balanced, or lighter on the left
+                continue
+
+            # Move as many as possible from the tail to balance
+            for _ in range(min(start_count, tail.count(end_char))):
+                end_index = tail.index(end_char) + len(end_char)
+                # Move anything in the tail before the end char too
+                middle += tail[:end_index]
+                tail = tail[end_index:]
+
+        if _http_re.match(middle):
+            if middle.startswith("https://") or middle.startswith("http://"):
+                middle = (
+                    f'<a href="{middle}"{rel_attr}{target_attr}>{trim_url(middle)}</a>'
+                )
+            else:
+                middle = (
+                    f'<a href="https://{middle}"{rel_attr}{target_attr}>'
+                    f"{trim_url(middle)}</a>"
+                )
+
+        elif middle.startswith("mailto:") and _email_re.match(middle[7:]):
+            middle = f'<a href="{middle}">{middle[7:]}</a>'
+
+        elif (
+            "@" in middle
+            and not middle.startswith("www.")
+            # ignore values like `@a@b`
+            and not middle.startswith("@")
+            and ":" not in middle
+            and _email_re.match(middle)
+        ):
+            middle = f'<a href="mailto:{middle}">{middle}</a>'
+
+        elif extra_schemes is not None:
+            for scheme in extra_schemes:
+                if middle != scheme and middle.startswith(scheme):
+                    middle = f'<a href="{middle}"{rel_attr}{target_attr}>{middle}</a>'
+
+        words[i] = f"{head}{middle}{tail}"
+
+    return "".join(words)
 
 
-@flatten.register(OneOf)
-def _flatten_oneof(space: OneOf, x: tuple[int, Any]) -> NDArray[Any]:
-    idx, sample = x
-    sub_space = space.spaces[idx]
-    flat_sample = flatten(sub_space, sample)
+def generate_lorem_ipsum(
+    n: int = 5, html: bool = True, min: int = 20, max: int = 100
+) -> str:
+    """Generate some lorem ipsum for the template."""
+    from .constants import LOREM_IPSUM_WORDS
 
-    max_flatdim = flatdim(space) - 1  # Don't include the index
-    if flat_sample.size < max_flatdim:
-        padding = np.full(
-            max_flatdim - flat_sample.size, flat_sample[0], dtype=flat_sample.dtype
-        )
-        flat_sample = np.concatenate([flat_sample, padding])
+    words = LOREM_IPSUM_WORDS.split()
+    result = []
 
-    return np.concatenate([[idx], flat_sample])
+    for _ in range(n):
+        next_capitalized = True
+        last_comma = last_fullstop = 0
+        word = None
+        last = None
+        p = []
 
+        # each paragraph contains out of 20 to 100 words.
+        for idx, _ in enumerate(range(randrange(min, max))):
+            while True:
+                word = choice(words)
+                if word != last:
+                    last = word
+                    break
+            if next_capitalized:
+                word = word.capitalize()
+                next_capitalized = False
+            # add commas
+            if idx - randrange(3, 8) > last_comma:
+                last_comma = idx
+                last_fullstop += 2
+                word += ","
+            # add end of sentences
+            if idx - randrange(10, 20) > last_fullstop:
+                last_comma = last_fullstop = idx
+                word += "."
+                next_capitalized = True
+            p.append(word)
 
-@singledispatch
-def unflatten(space: Space[T], x: FlatType) -> T:
-    """Unflatten a data point from a space.
+        # ensure that the paragraph ends with a dot.
+        p_str = " ".join(p)
 
-    This reverses the transformation applied by :func:`flatten`. You must ensure
-    that the ``space`` argument is the same as for the :func:`flatten` call.
+        if p_str.endswith(","):
+            p_str = p_str[:-1] + "."
+        elif not p_str.endswith("."):
+            p_str += "."
 
-    Args:
-        space: The space used to unflatten ``x``
-        x: The array to unflatten
+        result.append(p_str)
 
-    Returns:
-        A point with a structure that matches the space.
-
-    Raises:
-        NotImplementedError: if the space is not defined in :mod:`gymnasium.spaces`.
-    """
-    raise NotImplementedError(f"Unknown space: `{space}`")
-
-
-@unflatten.register(Box)
-@unflatten.register(MultiBinary)
-def _unflatten_box_multibinary(
-    space: Box | MultiBinary, x: NDArray[Any]
-) -> NDArray[Any]:
-    return np.asarray(x, dtype=space.dtype).reshape(space.shape)
-
-
-@unflatten.register(Discrete)
-def _unflatten_discrete(space: Discrete, x: NDArray[IntType | np.float64]) -> IntType:
-    nonzero = np.nonzero(x)
-    if len(nonzero[0]) == 0:
-        raise ValueError(
-            f"{x} is not a valid one-hot encoded vector and can not be unflattened to space {space}. "
-            "Not all valid samples in a flattened space can be unflattened."
-        )
-    return space.start + nonzero[0][0].astype(space.dtype)
-
-
-@unflatten.register(MultiDiscrete)
-def _unflatten_multidiscrete(
-    space: MultiDiscrete, x: NDArray[np.integer[Any]]
-) -> NDArray[np.integer[Any]]:
-    offsets = np.zeros((space.nvec.size + 1,), dtype=space.dtype)
-    offsets[1:] = np.cumsum(space.nvec.flatten())
-    (indices,) = np.nonzero(x)
-    if len(indices) == 0:
-        raise ValueError(
-            f"{x} is not a concatenation of one-hot encoded vectors and can not be unflattened to space {space}. "
-            "Not all valid samples in a flattened space can be unflattened."
-        )
-    return (
-        np.asarray(indices - offsets[:-1], dtype=space.dtype).reshape(space.shape)
-        + space.start
+    if not html:
+        return "\n\n".join(result)
+    return markupsafe.Markup(
+        "\n".join(f"<p>{markupsafe.escape(x)}</p>" for x in result)
     )
 
 
-@unflatten.register(Tuple)
-def _unflatten_tuple(
-    space: Tuple, x: NDArray[Any] | tuple[Any, ...]
-) -> tuple[Any, ...]:
-    if space.is_np_flattenable:
-        assert isinstance(
-            x, np.ndarray
-        ), f"{space} is numpy-flattenable. Thus, you should only unflatten numpy arrays for this space. Got a {type(x)}"
-        dims = np.asarray([flatdim(s) for s in space.spaces], dtype=np.int_)
-        list_flattened = np.split(x, np.cumsum(dims[:-1]))
-        return tuple(
-            unflatten(s, flattened)
-            for flattened, s in zip(list_flattened, space.spaces)
-        )
-    assert isinstance(
-        x, tuple
-    ), f"{space} is not numpy-flattenable. Thus, you should only unflatten tuples for this space. Got a {type(x)}"
-    return tuple(unflatten(s, flattened) for flattened, s in zip(x, space.spaces))
+def url_quote(obj: t.Any, charset: str = "utf-8", for_qs: bool = False) -> str:
+    """Quote a string for use in a URL using the given charset.
+
+    :param obj: String or bytes to quote. Other types are converted to
+        string then encoded to bytes using the given charset.
+    :param charset: Encode text to bytes using this charset.
+    :param for_qs: Quote "/" and use "+" for spaces.
+    """
+    if not isinstance(obj, bytes):
+        if not isinstance(obj, str):
+            obj = str(obj)
+
+        obj = obj.encode(charset)
+
+    safe = b"" if for_qs else b"/"
+    rv = quote_from_bytes(obj, safe)
+
+    if for_qs:
+        rv = rv.replace("%20", "+")
+
+    return rv
 
 
-@unflatten.register(Dict)
-def _unflatten_dict(space: Dict, x: NDArray[Any] | dict[str, Any]) -> dict[str, Any]:
-    if space.is_np_flattenable:
-        dims = np.asarray([flatdim(s) for s in space.spaces.values()], dtype=np.int_)
-        list_flattened = np.split(x, np.cumsum(dims[:-1]))
+@abc.MutableMapping.register
+class LRUCache:
+    """A simple LRU Cache implementation."""
+
+    # this is fast for small capacities (something below 1000) but doesn't
+    # scale.  But as long as it's only used as storage for templates this
+    # won't do any harm.
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self._mapping: t.Dict[t.Any, t.Any] = {}
+        self._queue: te.Deque[t.Any] = deque()
+        self._postinit()
+
+    def _postinit(self) -> None:
+        # alias all queue methods for faster lookup
+        self._popleft = self._queue.popleft
+        self._pop = self._queue.pop
+        self._remove = self._queue.remove
+        self._wlock = Lock()
+        self._append = self._queue.append
+
+    def __getstate__(self) -> t.Mapping[str, t.Any]:
         return {
-            key: unflatten(s, flattened)
-            for flattened, (key, s) in zip(list_flattened, space.spaces.items())
+            "capacity": self.capacity,
+            "_mapping": self._mapping,
+            "_queue": self._queue,
         }
 
-    assert isinstance(
-        x, dict
-    ), f"{space} is not numpy-flattenable. Thus, you should only unflatten dictionary for this space. Got a {type(x)}"
-    return {key: unflatten(s, x[key]) for key, s in space.spaces.items()}
+    def __setstate__(self, d: t.Mapping[str, t.Any]) -> None:
+        self.__dict__.update(d)
+        self._postinit()
 
+    def __getnewargs__(self) -> t.Tuple[t.Any, ...]:
+        return (self.capacity,)
 
-@unflatten.register(Graph)
-def _unflatten_graph(space: Graph, x: GraphInstance) -> GraphInstance:
-    """We're not using `.unflatten() for :class:`Box` and :class:`Discrete` because a graph is not a homogeneous space.
+    def copy(self) -> "te.Self":
+        """Return a shallow copy of the instance."""
+        rv = self.__class__(self.capacity)
+        rv._mapping.update(self._mapping)
+        rv._queue.extend(self._queue)
+        return rv
 
-    The size of the outcome is actually not fixed, but determined based on the number of
-    nodes and edges in the graph.
-    """
+    def get(self, key: t.Any, default: t.Any = None) -> t.Any:
+        """Return an item from the cache dict or `default`"""
+        try:
+            return self[key]
+        except KeyError:
+            return default
 
-    def _graph_unflatten(unflatten_space, unflatten_x):
-        result = None
-        if unflatten_space is not None and unflatten_x is not None:
-            if isinstance(unflatten_space, Box):
-                result = unflatten_x.reshape(-1, *unflatten_space.shape)
-            elif isinstance(unflatten_space, Discrete):
-                result = np.asarray(np.nonzero(unflatten_x))[-1, :]
+    def setdefault(self, key: t.Any, default: t.Any = None) -> t.Any:
+        """Set `default` if the key is not in the cache otherwise
+        leave unchanged. Return the value of this key.
+        """
+        try:
+            return self[key]
+        except KeyError:
+            self[key] = default
+            return default
+
+    def clear(self) -> None:
+        """Clear the cache."""
+        with self._wlock:
+            self._mapping.clear()
+            self._queue.clear()
+
+    def __contains__(self, key: t.Any) -> bool:
+        """Check if a key exists in this cache."""
+        return key in self._mapping
+
+    def __len__(self) -> int:
+        """Return the current size of the cache."""
+        return len(self._mapping)
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self._mapping!r}>"
+
+    def __getitem__(self, key: t.Any) -> t.Any:
+        """Get an item from the cache. Moves the item up so that it has the
+        highest priority then.
+
+        Raise a `KeyError` if it does not exist.
+        """
+        with self._wlock:
+            rv = self._mapping[key]
+
+            if self._queue[-1] != key:
+                try:
+                    self._remove(key)
+                except ValueError:
+                    # if something removed the key from the container
+                    # when we read, ignore the ValueError that we would
+                    # get otherwise.
+                    pass
+
+                self._append(key)
+
+            return rv
+
+    def __setitem__(self, key: t.Any, value: t.Any) -> None:
+        """Sets the value for an item. Moves the item up so that it
+        has the highest priority then.
+        """
+        with self._wlock:
+            if key in self._mapping:
+                self._remove(key)
+            elif len(self._mapping) == self.capacity:
+                del self._mapping[self._popleft()]
+
+            self._append(key)
+            self._mapping[key] = value
+
+    def __delitem__(self, key: t.Any) -> None:
+        """Remove an item from the cache dict.
+        Raise a `KeyError` if it does not exist.
+        """
+        with self._wlock:
+            del self._mapping[key]
+
+            try:
+                self._remove(key)
+            except ValueError:
+                pass
+
+    def items(self) -> t.Iterable[t.Tuple[t.Any, t.Any]]:
+        """Return a list of items."""
+        result = [(key, self._mapping[key]) for key in list(self._queue)]
+        result.reverse()
         return result
 
-    nodes = _graph_unflatten(space.node_space, x.nodes)
-    edges = _graph_unflatten(space.edge_space, x.edges)
+    def values(self) -> t.Iterable[t.Any]:
+        """Return a list of all values."""
+        return [x[1] for x in self.items()]
 
-    return GraphInstance(nodes, edges, x.edge_links)
+    def keys(self) -> t.Iterable[t.Any]:
+        """Return a list of all keys ordered by most recent usage."""
+        return list(self)
 
+    def __iter__(self) -> t.Iterator[t.Any]:
+        return reversed(tuple(self._queue))
 
-@unflatten.register(Text)
-def _unflatten_text(space: Text, x: NDArray[np.int32]) -> str:
-    return "".join(
-        [space.character_list[val] for val in x if val < len(space.character_set)]
-    )
+    def __reversed__(self) -> t.Iterator[t.Any]:
+        """Iterate over the keys in the cache dict, oldest items
+        coming first.
+        """
+        return iter(tuple(self._queue))
 
-
-@unflatten.register(Sequence)
-def _unflatten_sequence(space: Sequence, x: tuple[Any, ...]) -> tuple[Any, ...] | Any:
-    if space.stack:
-        flattened_space = flatten_space(space.feature_space)
-        flatten_iters = gym.vector.utils.iterate(flattened_space, x)
-        unflattened_samples = [
-            unflatten(space.feature_space, sample) for sample in flatten_iters
-        ]
-        out = gym.vector.utils.create_empty_array(
-            space.feature_space, len(unflattened_samples)
-        )
-        return gym.vector.utils.concatenate(
-            space.feature_space, unflattened_samples, out
-        )
-    else:
-        return tuple(unflatten(space.feature_space, item) for item in x)
+    __copy__ = copy
 
 
-@unflatten.register(OneOf)
-def _unflatten_oneof(space: OneOf, x: NDArray[Any]) -> tuple[int, Any]:
-    idx = np.int64(x[0])
-    sub_space = space.spaces[idx]
+def select_autoescape(
+    enabled_extensions: t.Collection[str] = ("html", "htm", "xml"),
+    disabled_extensions: t.Collection[str] = (),
+    default_for_string: bool = True,
+    default: bool = False,
+) -> t.Callable[[t.Optional[str]], bool]:
+    """Intelligently sets the initial value of autoescaping based on the
+    filename of the template.  This is the recommended way to configure
+    autoescaping if you do not want to write a custom function yourself.
 
-    original_size = flatdim(sub_space)
-    trimmed_sample = x[1 : 1 + original_size]
+    If you want to enable it for all templates created from strings or
+    for all templates with `.html` and `.xml` extensions::
 
-    return idx, unflatten(sub_space, trimmed_sample)
+        from jinja2 import Environment, select_autoescape
+        env = Environment(autoescape=select_autoescape(
+            enabled_extensions=('html', 'xml'),
+            default_for_string=True,
+        ))
 
+    Example configuration to turn it on at all times except if the template
+    ends with `.txt`::
 
-@singledispatch
-def flatten_space(space: Space[Any]) -> Box | Dict | Sequence | Tuple | Graph:
-    """Flatten a space into a space that is as flat as possible.
+        from jinja2 import Environment, select_autoescape
+        env = Environment(autoescape=select_autoescape(
+            disabled_extensions=('txt',),
+            default_for_string=True,
+            default=True,
+        ))
 
-    This function will attempt to flatten ``space`` into a single :class:`gymnasium.spaces.Box` space.
-    However, this might not be possible when ``space`` is an instance of :class:`gymnasium.spaces.Graph`,
-    :class:`gymnasium.spaces.Sequence` or a compound space that contains a :class:`gymnasium.spaces.Graph`
-    or :class:`gymnasium.spaces.Sequence` space.
-    This is equivalent to :func:`flatten`, but operates on the space itself. The
-    result for non-graph spaces is always a :class:`gymnasium.spaces.Box` with flat boundaries. While
-    the result for graph spaces is always a :class:`gymnasium.spaces.Graph` with
-    :attr:`Graph.node_space` being a ``Box``
-    with flat boundaries and :attr:`Graph.edge_space` being a ``Box`` with flat boundaries or
-    ``None``. The box has exactly :func:`flatdim` dimensions. Flattening a sample
-    of the original space has the same effect as taking a sample of the flattened
-    space. However, sampling from the flattened space is not necessarily reversible.
-    For example, sampling from a flattened Discrete space is the same as sampling from
-    a Box, and the results may not be integers or one-hot encodings. This may result in
-    errors or non-uniform sampling.
+    The `enabled_extensions` is an iterable of all the extensions that
+    autoescaping should be enabled for.  Likewise `disabled_extensions` is
+    a list of all templates it should be disabled for.  If a template is
+    loaded from a string then the default from `default_for_string` is used.
+    If nothing matches then the initial value of autoescaping is set to the
+    value of `default`.
 
-    Args:
-        space: The space to flatten
+    For security reasons this function operates case insensitive.
 
-    Returns:
-        A flattened Box
-
-    Raises:
-        NotImplementedError: if the space is not defined in :mod:`gymnasium.spaces`.
-
-    Example - Flatten spaces.Box:
-        >>> from gymnasium.spaces import Box
-        >>> box = Box(0.0, 1.0, shape=(3, 4, 5))
-        >>> box
-        Box(0.0, 1.0, (3, 4, 5), float32)
-        >>> flatten_space(box)
-        Box(0.0, 1.0, (60,), float32)
-        >>> flatten(box, box.sample()) in flatten_space(box)
-        True
-
-    Example - Flatten spaces.Discrete:
-        >>> from gymnasium.spaces import Discrete
-        >>> discrete = Discrete(5)
-        >>> flatten_space(discrete)
-        Box(0, 1, (5,), int64)
-        >>> flatten(discrete, discrete.sample()) in flatten_space(discrete)
-        True
-
-    Example - Flatten spaces.Dict:
-        >>> from gymnasium.spaces import Dict, Discrete, Box
-        >>> space = Dict({"position": Discrete(2), "velocity": Box(0, 1, shape=(2, 2))})
-        >>> flatten_space(space)
-        Box(0.0, 1.0, (6,), float64)
-        >>> flatten(space, space.sample()) in flatten_space(space)
-        True
-
-    Example - Flatten spaces.Graph:
-        >>> from gymnasium.spaces import Graph, Discrete, Box
-        >>> space = Graph(node_space=Box(low=-100, high=100, shape=(3, 4)), edge_space=Discrete(5))
-        >>> flatten_space(space)
-        Graph(Box(-100.0, 100.0, (12,), float32), Box(0, 1, (5,), int64))
-        >>> flatten(space, space.sample()) in flatten_space(space)
-        True
+    .. versionadded:: 2.9
     """
-    raise NotImplementedError(f"Unknown space: `{space}`")
+    enabled_patterns = tuple(f".{x.lstrip('.').lower()}" for x in enabled_extensions)
+    disabled_patterns = tuple(f".{x.lstrip('.').lower()}" for x in disabled_extensions)
+
+    def autoescape(template_name: t.Optional[str]) -> bool:
+        if template_name is None:
+            return default_for_string
+        template_name = template_name.lower()
+        if template_name.endswith(enabled_patterns):
+            return True
+        if template_name.endswith(disabled_patterns):
+            return False
+        return default
+
+    return autoescape
 
 
-@flatten_space.register(Box)
-def _flatten_space_box(space: Box) -> Box:
-    return Box(space.low.flatten(), space.high.flatten(), dtype=space.dtype)
+def htmlsafe_json_dumps(
+    obj: t.Any, dumps: t.Optional[t.Callable[..., str]] = None, **kwargs: t.Any
+) -> markupsafe.Markup:
+    """Serialize an object to a string of JSON with :func:`json.dumps`,
+    then replace HTML-unsafe characters with Unicode escapes and mark
+    the result safe with :class:`~markupsafe.Markup`.
 
+    This is available in templates as the ``|tojson`` filter.
 
-@flatten_space.register(Discrete)
-@flatten_space.register(MultiBinary)
-@flatten_space.register(MultiDiscrete)
-def _flatten_space_binary(space: Discrete | MultiBinary | MultiDiscrete) -> Box:
-    return Box(low=0, high=1, shape=(flatdim(space),), dtype=space.dtype)
+    The following characters are escaped: ``<``, ``>``, ``&``, ``'``.
 
+    The returned string is safe to render in HTML documents and
+    ``<script>`` tags. The exception is in HTML attributes that are
+    double quoted; either use single quotes or the ``|forceescape``
+    filter.
 
-@flatten_space.register(Tuple)
-def _flatten_space_tuple(space: Tuple) -> Box | Tuple:
-    if space.is_np_flattenable:
-        space_list = [flatten_space(s) for s in space.spaces]
-        return Box(
-            low=np.concatenate([s.low for s in space_list]),
-            high=np.concatenate([s.high for s in space_list]),
-            dtype=np.result_type(*[s.dtype for s in space_list]),
-        )
-    return Tuple(spaces=[flatten_space(s) for s in space.spaces])
+    :param obj: The object to serialize to JSON.
+    :param dumps: The ``dumps`` function to use. Defaults to
+        ``env.policies["json.dumps_function"]``, which defaults to
+        :func:`json.dumps`.
+    :param kwargs: Extra arguments to pass to ``dumps``. Merged onto
+        ``env.policies["json.dumps_kwargs"]``.
 
+    .. versionchanged:: 3.0
+        The ``dumper`` parameter is renamed to ``dumps``.
 
-@flatten_space.register(Dict)
-def _flatten_space_dict(space: Dict) -> Box | Dict:
-    if space.is_np_flattenable:
-        space_list = [flatten_space(s) for s in space.spaces.values()]
-        return Box(
-            low=np.concatenate([s.low for s in space_list]),
-            high=np.concatenate([s.high for s in space_list]),
-            dtype=np.result_type(*[s.dtype for s in space_list]),
-        )
-    return Dict(
-        spaces={key: flatten_space(space) for key, space in space.spaces.items()}
-    )
-
-
-@flatten_space.register(Graph)
-def _flatten_space_graph(space: Graph) -> Graph:
-    return Graph(
-        node_space=flatten_space(space.node_space),
-        edge_space=(
-            flatten_space(space.edge_space) if space.edge_space is not None else None
-        ),
-    )
-
-
-@flatten_space.register(Text)
-def _flatten_space_text(space: Text) -> Box:
-    return Box(
-        low=0, high=len(space.character_set), shape=(space.max_length,), dtype=np.int32
-    )
-
-
-@flatten_space.register(Sequence)
-def _flatten_space_sequence(space: Sequence) -> Sequence:
-    return Sequence(flatten_space(space.feature_space), stack=space.stack)
-
-
-@flatten_space.register(OneOf)
-def _flatten_space_oneof(space: OneOf) -> Box:
-    num_subspaces = len(space.spaces)
-    max_flatdim = max(flatdim(s) for s in space.spaces) + 1
-
-    lows = np.array([np.min(flatten_space(s).low) for s in space.spaces])
-    highs = np.array([np.max(flatten_space(s).high) for s in space.spaces])
-
-    overall_low = np.min(lows)
-    overall_high = np.max(highs)
-
-    low = np.concatenate([[0], np.full(max_flatdim - 1, overall_low)])
-    high = np.concatenate([[num_subspaces - 1], np.full(max_flatdim - 1, overall_high)])
-
-    dtype = np.result_type(*[s.dtype for s in space.spaces if hasattr(s, "dtype")])
-    return Box(low=low, high=high, shape=(max_flatdim,), dtype=dtype)
-
-
-@singledispatch
-def is_space_dtype_shape_equiv(space_1: Space, space_2: Space) -> bool:
-    """Returns if two spaces share a common dtype and shape (plus any critical variables).
-
-    This function is primarily used to check for compatibility of different spaces in a vector environment.
-
-    Args:
-        space_1: A Gymnasium space
-        space_2: A Gymnasium space
-
-    Returns:
-        If the two spaces share a common dtype and shape (plus any critical variables).
+    .. versionadded:: 2.9
     """
-    if isinstance(space_1, Space) and isinstance(space_2, Space):
-        raise NotImplementedError(
-            "`check_dtype_shape_equivalence` doesn't support Generic Gymnasium Spaces, "
-        )
-    else:
-        raise TypeError()
+    if dumps is None:
+        dumps = json.dumps
 
-
-@is_space_dtype_shape_equiv.register(Box)
-@is_space_dtype_shape_equiv.register(Discrete)
-@is_space_dtype_shape_equiv.register(MultiDiscrete)
-@is_space_dtype_shape_equiv.register(MultiBinary)
-def _is_space_fundamental_dtype_shape_equiv(space_1, space_2):
-    return (
-        # this check is necessary as singledispatch only checks the first variable and there are many options
-        type(space_1) is type(space_2)
-        and space_1.shape == space_2.shape
-        and space_1.dtype == space_2.dtype
+    return markupsafe.Markup(
+        dumps(obj, **kwargs)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("'", "\\u0027")
     )
 
 
-@is_space_dtype_shape_equiv.register(Text)
-def _is_space_text_dtype_shape_equiv(space_1: Text, space_2):
-    return (
-        isinstance(space_2, Text)
-        and space_1.max_length == space_2.max_length
-        and space_1.character_set == space_2.character_set
-    )
+class Cycler:
+    """Cycle through values by yield them one at a time, then restarting
+    once the end is reached. Available as ``cycler`` in templates.
+
+    Similar to ``loop.cycle``, but can be used outside loops or across
+    multiple loops. For example, render a list of folders and files in a
+    list, alternating giving them "odd" and "even" classes.
+
+    .. code-block:: html+jinja
+
+        {% set row_class = cycler("odd", "even") %}
+        <ul class="browser">
+        {% for folder in folders %}
+          <li class="folder {{ row_class.next() }}">{{ folder }}
+        {% endfor %}
+        {% for file in files %}
+          <li class="file {{ row_class.next() }}">{{ file }}
+        {% endfor %}
+        </ul>
+
+    :param items: Each positional argument will be yielded in the order
+        given for each cycle.
+
+    .. versionadded:: 2.1
+    """
+
+    def __init__(self, *items: t.Any) -> None:
+        if not items:
+            raise RuntimeError("at least one item has to be provided")
+        self.items = items
+        self.pos = 0
+
+    def reset(self) -> None:
+        """Resets the current item to the first item."""
+        self.pos = 0
+
+    @property
+    def current(self) -> t.Any:
+        """Return the current item. Equivalent to the item that will be
+        returned next time :meth:`next` is called.
+        """
+        return self.items[self.pos]
+
+    def next(self) -> t.Any:
+        """Return the current item, then advance :attr:`current` to the
+        next item.
+        """
+        rv = self.current
+        self.pos = (self.pos + 1) % len(self.items)
+        return rv
+
+    __next__ = next
 
 
-@is_space_dtype_shape_equiv.register(Dict)
-def _is_space_dict_dtype_shape_equiv(space_1: Dict, space_2):
-    return (
-        isinstance(space_2, Dict)
-        and space_1.keys() == space_2.keys()
-        and all(
-            is_space_dtype_shape_equiv(space_1[key], space_2[key])
-            for key in space_1.keys()
-        )
-    )
+class Joiner:
+    """A joining helper for templates."""
+
+    def __init__(self, sep: str = ", ") -> None:
+        self.sep = sep
+        self.used = False
+
+    def __call__(self) -> str:
+        if not self.used:
+            self.used = True
+            return ""
+        return self.sep
 
 
-@is_space_dtype_shape_equiv.register(Tuple)
-def _is_space_tuple_dtype_shape_equiv(space_1, space_2):
-    return isinstance(space_2, Tuple) and all(
-        is_space_dtype_shape_equiv(space_1[i], space_2[i]) for i in range(len(space_1))
-    )
+class Namespace:
+    """A namespace object that can hold arbitrary attributes.  It may be
+    initialized from a dictionary or with keyword arguments."""
 
+    def __init__(*args: t.Any, **kwargs: t.Any) -> None:  # noqa: B902
+        self, args = args[0], args[1:]
+        self.__attrs = dict(*args, **kwargs)
 
-@is_space_dtype_shape_equiv.register(Graph)
-def _is_space_graph_dtype_shape_equiv(space_1: Graph, space_2):
-    return (
-        isinstance(space_2, Graph)
-        and is_space_dtype_shape_equiv(space_1.node_space, space_2.node_space)
-        and (
-            (space_1.edge_space is None and space_2.edge_space is None)
-            or (
-                space_1.edge_space is not None
-                and space_2.edge_space is not None
-                and is_space_dtype_shape_equiv(space_1.edge_space, space_2.edge_space)
-            )
-        )
-    )
+    def __getattribute__(self, name: str) -> t.Any:
+        # __class__ is needed for the awaitable check in async mode
+        if name in {"_Namespace__attrs", "__class__"}:
+            return object.__getattribute__(self, name)
+        try:
+            return self.__attrs[name]
+        except KeyError:
+            raise AttributeError(name) from None
 
+    def __setitem__(self, name: str, value: t.Any) -> None:
+        self.__attrs[name] = value
 
-@is_space_dtype_shape_equiv.register(OneOf)
-def _is_space_oneof_dtype_shape_equiv(space_1: OneOf, space_2):
-    return (
-        isinstance(space_2, OneOf)
-        and len(space_1) == len(space_2)
-        and all(
-            is_space_dtype_shape_equiv(space_1[i], space_2[i])
-            for i in range(len(space_1))
-        )
-    )
-
-
-@is_space_dtype_shape_equiv.register(Sequence)
-def _is_space_sequence_dtype_shape_equiv(space_1: Sequence, space_2):
-    return (
-        isinstance(space_2, Sequence)
-        and space_1.stack is space_2.stack
-        and is_space_dtype_shape_equiv(space_1.feature_space, space_2.feature_space)
-    )
+    def __repr__(self) -> str:
+        return f"<Namespace {self.__attrs!r}>"

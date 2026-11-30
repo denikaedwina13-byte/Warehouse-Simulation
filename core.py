@@ -1,743 +1,647 @@
+"""Core API for Environment, Wrapper, ActionWrapper, RewardWrapper and ObservationWrapper."""
+
 from __future__ import annotations
 
-import io
-import logging
-import os
-import re
-from glob import has_magic
-from pathlib import Path
+from copy import deepcopy
+from typing import TYPE_CHECKING, Any, Generic, SupportsFloat, TypeVar
 
-# for backwards compat, we export cache things from here too
-from fsspec.caching import (  # noqa: F401
-    BaseCache,
-    BlockCache,
-    BytesCache,
-    MMapCache,
-    ReadAheadCache,
-    caches,
-)
-from fsspec.compression import compr
-from fsspec.config import conf
-from fsspec.registry import filesystem, get_filesystem_class
-from fsspec.utils import (
-    _unstrip_protocol,
-    build_name_function,
-    infer_compression,
-    stringify_path,
-)
+import numpy as np
 
-logger = logging.getLogger("fsspec")
+import gymnasium
+from gymnasium import spaces
+from gymnasium.utils import RecordConstructorArgs, seeding
 
 
-class OpenFile:
-    """
-    File-like object to be used in a context
+if TYPE_CHECKING:
+    from gymnasium.envs.registration import EnvSpec, WrapperSpec
 
-    Can layer (buffered) text-mode and compression over any file-system, which
-    are typically binary-only.
+ObsType = TypeVar("ObsType")
+ActType = TypeVar("ActType")
+RenderFrame = TypeVar("RenderFrame")
 
-    These instances are safe to serialize, as the low-level file object
-    is not created until invoked using ``with``.
 
-    Parameters
-    ----------
-    fs: FileSystem
-        The file system to use for opening the file. Should be a subclass or duck-type
-        with ``fsspec.spec.AbstractFileSystem``
-    path: str
-        Location to open
-    mode: str like 'rb', optional
-        Mode of the opened file
-    compression: str or None, optional
-        Compression to apply
-    encoding: str or None, optional
-        The encoding to use if opened in text mode.
-    errors: str or None, optional
-        How to handle encoding errors if opened in text mode.
-    newline: None or str
-        Passed to TextIOWrapper in text mode, how to handle line endings.
-    autoopen: bool
-        If True, calls open() immediately. Mostly used by pickle
-    pos: int
-        If given and autoopen is True, seek to this location immediately
+class Env(Generic[ObsType, ActType]):
+    r"""The main Gymnasium class for implementing Reinforcement Learning Agents environments.
+
+    The class encapsulates an environment with arbitrary behind-the-scenes dynamics through the :meth:`step` and :meth:`reset` functions.
+    An environment can be partially or fully observed by single agents. For multi-agent environments, see PettingZoo.
+
+    The main API methods that users of this class need to know are:
+
+    - :meth:`step` - Updates an environment with actions returning the next agent observation, the reward for taking that actions,
+      if the environment has terminated or truncated due to the latest action and information from the environment about the step, i.e. metrics, debug info.
+    - :meth:`reset` - Resets the environment to an initial state, required before calling step.
+      Returns the first agent observation for an episode and information, i.e. metrics, debug info.
+    - :meth:`render` - Renders the environments to help visualise what the agent see, examples modes are "human", "rgb_array", "ansi" for text.
+    - :meth:`close` - Closes the environment, important when external software is used, i.e. pygame for rendering, databases
+
+    Environments have additional attributes for users to understand the implementation
+
+    - :attr:`action_space` - The Space object corresponding to valid actions, all valid actions should be contained within the space.
+    - :attr:`observation_space` - The Space object corresponding to valid observations, all valid observations should be contained within the space.
+    - :attr:`spec` - An environment spec that contains the information used to initialize the environment from :meth:`gymnasium.make`
+    - :attr:`metadata` - The metadata of the environment, e.g. `{"render_modes": ["rgb_array", "human"], "render_fps": 30}`. For Jax or Torch, this can be indicated to users with `"jax"=True` or `"torch"=True`.
+    - :attr:`np_random` - The random number generator for the environment. This is automatically assigned during
+      ``super().reset(seed=seed)`` and when assessing :attr:`np_random`.
+
+    .. seealso:: For modifying or extending environments use the :class:`gymnasium.Wrapper` class
+
+    Note:
+        To get reproducible sampling of actions, a seed can be set with ``env.action_space.seed(123)``.
+
+    Note:
+        For strict type checking (e.g. mypy or pyright), :class:`Env` is a generic class with two parameterized types: ``ObsType`` and ``ActType``.
+        The ``ObsType`` and ``ActType`` are the expected types of the observations and actions used in :meth:`reset` and :meth:`step`.
+        The environment's :attr:`observation_space` and :attr:`action_space` should have type ``Space[ObsType]`` and ``Space[ActType]``,
+        see a space's implementation to find its parameterized type.
     """
 
-    def __init__(
-        self,
-        fs,
-        path,
-        mode="rb",
-        compression=None,
-        encoding=None,
-        errors=None,
-        newline=None,
-    ):
-        self.fs = fs
-        self.path = path
-        self.mode = mode
-        self.compression = get_compression(path, compression)
-        self.encoding = encoding
-        self.errors = errors
-        self.newline = newline
-        self.fobjects = []
+    # Set this in SOME subclasses
+    metadata: dict[str, Any] = {"render_modes": []}
+    # define render_mode if your environment supports rendering
+    render_mode: str | None = None
+    spec: EnvSpec | None = None
 
-    def __reduce__(self):
-        return (
-            OpenFile,
-            (
-                self.fs,
-                self.path,
-                self.mode,
-                self.compression,
-                self.encoding,
-                self.errors,
-                self.newline,
-            ),
-        )
+    # Set these in ALL subclasses
+    action_space: spaces.Space[ActType]
+    observation_space: spaces.Space[ObsType]
 
-    def __repr__(self):
-        return f"<OpenFile '{self.path}'>"
+    # Created
+    _np_random: np.random.Generator | None = None
+    # will be set to the "invalid" value -1 if the seed of the currently set rng is unknown
+    _np_random_seed: int | None = None
 
-    def __enter__(self):
-        mode = self.mode.replace("t", "").replace("b", "") + "b"
+    def step(
+        self, action: ActType
+    ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
+        """Run one timestep of the environment's dynamics using the agent actions.
 
-        try:
-            f = self.fs.open(self.path, mode=mode)
-        except FileNotFoundError as e:
-            if has_magic(self.path):
-                raise FileNotFoundError(
-                    "%s not found. The URL contains glob characters: you maybe needed\n"
-                    "to pass expand=True in fsspec.open() or the storage_options of \n"
-                    "your library. You can also set the config value 'open_expand'\n"
-                    "before import, or fsspec.core.DEFAULT_EXPAND at runtime, to True.",
-                    self.path,
-                ) from e
-            raise
+        When the end of an episode is reached (``terminated or truncated``), it is necessary to call :meth:`reset` to
+        reset this environment's state for the next episode.
 
-        self.fobjects = [f]
+        .. versionchanged:: 0.26
 
-        if self.compression is not None:
-            compress = compr[self.compression]
-            f = compress(f, mode=mode[0])
-            self.fobjects.append(f)
+            The Step API was changed removing ``done`` in favor of ``terminated`` and ``truncated`` to make it clearer
+            to users when the environment had terminated or truncated which is critical for reinforcement learning
+            bootstrapping algorithms.
 
-        if "b" not in self.mode:
-            # assume, for example, that 'r' is equivalent to 'rt' as in builtin
-            f = PickleableTextIOWrapper(
-                f, encoding=self.encoding, errors=self.errors, newline=self.newline
-            )
-            self.fobjects.append(f)
+        Args:
+            action (ActType): an action provided by the agent to update the environment state.
 
-        return self.fobjects[-1]
-
-    def __exit__(self, *args):
-        self.close()
-
-    @property
-    def full_name(self):
-        return _unstrip_protocol(self.path, self.fs)
-
-    def open(self):
-        """Materialise this as a real open file without context
-
-        The OpenFile object should be explicitly closed to avoid enclosed file
-        instances persisting. You must, therefore, keep a reference to the OpenFile
-        during the life of the file-like it generates.
+        Returns:
+            observation (ObsType): An element of the environment's :attr:`observation_space` as the next observation due to the agent actions.
+                An example is a numpy array containing the positions and velocities of the pole in CartPole.
+            reward (SupportsFloat): The reward as a result of taking the action.
+            terminated (bool): Whether the agent reaches the terminal state (as defined under the MDP of the task)
+                which can be positive or negative. An example is reaching the goal state or moving into the lava from
+                the Sutton and Barto Gridworld. If true, the user needs to call :meth:`reset`.
+            truncated (bool): Whether the truncation condition outside the scope of the MDP is satisfied.
+                Typically, this is a timelimit, but could also be used to indicate an agent physically going out of bounds.
+                Can be used to end the episode prematurely before a terminal state is reached.
+                If true, the user needs to call :meth:`reset`.
+            info (dict): Contains auxiliary diagnostic information (helpful for debugging, learning, and logging).
+                This might, for instance, contain: metrics that describe the agent's performance state, variables that are
+                hidden from observations, or individual reward terms that are combined to produce the total reward.
+                In OpenAI Gym <v26, it contains "TimeLimit.truncated" to distinguish truncation and termination,
+                however this is deprecated in favour of returning terminated and truncated variables.
+            done (bool): (Deprecated) A boolean value for if the episode has ended, in which case further :meth:`step` calls will
+                return undefined results. This was removed in OpenAI Gym v26 in favor of terminated and truncated attributes.
+                A done signal may be emitted for different reasons: Maybe the task underlying the environment was solved successfully,
+                a certain timelimit was exceeded, or the physics simulation has entered an invalid state.
         """
-        return self.__enter__()
+        raise NotImplementedError
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[ObsType, dict[str, Any]]:  # type: ignore
+        """Resets the environment to an initial internal state, returning an initial observation and info.
+
+        This method generates a new starting state often with some randomness to ensure that the agent explores the
+        state space and learns a generalised policy about the environment. This randomness can be controlled
+        with the ``seed`` parameter otherwise if the environment already has a random number generator and
+        :meth:`reset` is called with ``seed=None``, the RNG is not reset.
+
+        Therefore, :meth:`reset` should (in the typical use case) be called with a seed right after initialization and then never again.
+
+        For Custom environments, the first line of :meth:`reset` should be ``super().reset(seed=seed)`` which implements
+        the seeding correctly.
+
+        .. versionchanged:: v0.25
+
+            The ``return_info`` parameter was removed and now info is expected to be returned.
+
+        Args:
+            seed (optional int): The seed that is used to initialize the environment's PRNG (`np_random`) and
+                the read-only attribute `np_random_seed`.
+                If the environment does not already have a PRNG and ``seed=None`` (the default option) is passed,
+                a seed will be chosen from some source of entropy (e.g. timestamp or /dev/urandom).
+                However, if the environment already has a PRNG and ``seed=None`` is passed, the PRNG will *not* be reset
+                and the env's :attr:`np_random_seed` will *not* be altered.
+                If you pass an integer, the PRNG will be reset even if it already exists.
+                Usually, you want to pass an integer *right after the environment has been initialized and then never again*.
+                Please refer to the minimal example above to see this paradigm in action.
+            options (optional dict): Additional information to specify how the environment is reset (optional,
+                depending on the specific environment)
+
+        Returns:
+            observation (ObsType): Observation of the initial state. This will be an element of :attr:`observation_space`
+                (typically a numpy array) and is analogous to the observation returned by :meth:`step`.
+            info (dictionary):  This dictionary contains auxiliary information complementing ``observation``. It should be analogous to
+                the ``info`` returned by :meth:`step`.
+        """
+        # Initialize the RNG if the seed is manually passed
+        if seed is not None:
+            self._np_random, self._np_random_seed = seeding.np_random(seed)
+
+    def render(self) -> RenderFrame | list[RenderFrame] | None:
+        """Compute the render frames as specified by :attr:`render_mode` during the initialization of the environment.
+
+        The environment's :attr:`metadata` render modes (`env.metadata["render_modes"]`) should contain the possible
+        ways to implement the render modes. In addition, list versions for most render modes is achieved through
+        `gymnasium.make` which automatically applies a wrapper to collect rendered frames.
+
+        Note:
+            As the :attr:`render_mode` is known during ``__init__``, the objects used to render the environment state
+            should be initialised in ``__init__``.
+
+        By convention, if the :attr:`render_mode` is:
+
+        - None (default): no render is computed.
+        - "human": The environment is continuously rendered in the current display or terminal, usually for human consumption.
+          This rendering should occur during :meth:`step` and :meth:`render` doesn't need to be called. Returns ``None``.
+        - "rgb_array": Return a single frame representing the current state of the environment.
+          A frame is a ``np.ndarray`` with shape ``(x, y, 3)`` representing RGB values for an x-by-y pixel image.
+        - "ansi": Return a strings (``str``) or ``StringIO.StringIO`` containing a terminal-style text representation
+          for each time step. The text can include newlines and ANSI escape sequences (e.g. for colors).
+        - "rgb_array_list" and "ansi_list": List based version of render modes are possible (except Human) through the
+          wrapper, :py:class:`gymnasium.wrappers.RenderCollection` that is automatically applied during ``gymnasium.make(..., render_mode="rgb_array_list")``.
+          The frames collected are popped after :meth:`render` is called or :meth:`reset`.
+
+        Note:
+            Make sure that your class's :attr:`metadata` ``"render_modes"`` key includes the list of supported modes.
+
+        .. versionchanged:: 0.25.0
+
+            The render function was changed to no longer accept parameters, rather these parameters should be specified
+            in the environment initialised, i.e., ``gymnasium.make("CartPole-v1", render_mode="human")``
+        """
+        raise NotImplementedError
 
     def close(self):
-        """Close all encapsulated file objects"""
-        for f in reversed(self.fobjects):
-            if "r" not in self.mode and not f.closed:
-                f.flush()
-            f.close()
-        self.fobjects.clear()
+        """After the user has finished using the environment, close contains the code necessary to "clean up" the environment.
 
+        This is critical for closing rendering windows, database or HTTP connections.
+        Calling ``close`` on an already closed environment has no effect and won't raise an error.
+        """
+        pass
 
-class OpenFiles(list):
-    """List of OpenFile instances
+    @property
+    def unwrapped(self) -> Env[ObsType, ActType]:
+        """Returns the base non-wrapped environment.
 
-    Can be used in a single context, which opens and closes all of the
-    contained files. Normal list access to get the elements works as
-    normal.
+        Returns:
+            Env: The base non-wrapped :class:`gymnasium.Env` instance
+        """
+        return self
 
-    A special case is made for caching filesystems - the files will
-    be down/uploaded together at the start or end of the context, and
-    this may happen concurrently, if the target filesystem supports it.
-    """
+    @property
+    def np_random_seed(self) -> int:
+        """Returns the environment's internal :attr:`_np_random_seed` that if not set will first initialise with a random int as seed.
 
-    def __init__(self, *args, mode="rb", fs=None):
-        self.mode = mode
-        self.fs = fs
-        self.files = []
-        super().__init__(*args)
+        If :attr:`np_random_seed` was set directly instead of through :meth:`reset` or :meth:`set_np_random_through_seed`,
+        the seed will take the value -1.
+
+        Returns:
+            int: the seed of the current `np_random` or -1, if the seed of the rng is unknown
+        """
+        if self._np_random_seed is None:
+            self._np_random, self._np_random_seed = seeding.np_random()
+        return self._np_random_seed
+
+    @property
+    def np_random(self) -> np.random.Generator:
+        """Returns the environment's internal :attr:`_np_random` that if not set will initialise with a random seed.
+
+        Returns:
+            Instances of `np.random.Generator`
+        """
+        if self._np_random is None:
+            self._np_random, self._np_random_seed = seeding.np_random()
+        return self._np_random
+
+    @np_random.setter
+    def np_random(self, value: np.random.Generator):
+        """Sets the environment's internal :attr:`_np_random` with the user-provided Generator.
+
+        Since it is generally not possible to extract a seed from an instance of a random number generator,
+        this will also set the :attr:`_np_random_seed` to `-1`, which is not valid as input for the creation
+        of a numpy rng.
+        """
+        self._np_random = value
+        # Setting a numpy rng with -1 will cause a ValueError
+        self._np_random_seed = -1
+
+    def __str__(self):
+        """Returns a string of the environment with :attr:`spec` id's if :attr:`spec.
+
+        Returns:
+            A string identifying the environment
+        """
+        if self.spec is None:
+            return f"<{type(self).__name__} instance>"
+        else:
+            return f"<{type(self).__name__}<{self.spec.id}>>"
 
     def __enter__(self):
-        if self.fs is None:
-            raise ValueError("Context has already been used")
+        """Support with-statement for the environment."""
+        return self
 
-        fs = self.fs
-        while True:
-            if hasattr(fs, "open_many"):
-                # check for concurrent cache download; or set up for upload
-                self.files = fs.open_many(self)
-                return self.files
-            if hasattr(fs, "fs") and fs.fs is not None:
-                fs = fs.fs
+    def __exit__(self, *args: Any):
+        """Support with-statement for the environment and closes the environment."""
+        self.close()
+        # propagate exception
+        return False
+
+    def has_wrapper_attr(self, name: str) -> bool:
+        """Checks if the attribute `name` exists in the environment."""
+        return hasattr(self, name)
+
+    def get_wrapper_attr(self, name: str) -> Any:
+        """Gets the attribute `name` from the environment."""
+        return getattr(self, name)
+
+    def set_wrapper_attr(self, name: str, value: Any, *, force: bool = True) -> bool:
+        """Sets the attribute `name` on the environment with `value`, see `Wrapper.set_wrapper_attr` for more info."""
+        if force or hasattr(self, name):
+            setattr(self, name, value)
+            return True
+        return False
+
+
+WrapperObsType = TypeVar("WrapperObsType")
+WrapperActType = TypeVar("WrapperActType")
+
+
+class Wrapper(
+    Env[WrapperObsType, WrapperActType],
+    Generic[WrapperObsType, WrapperActType, ObsType, ActType],
+):
+    """Wraps a :class:`gymnasium.Env` to allow a modular transformation of the :meth:`step` and :meth:`reset` methods.
+
+    This class is the base class of all wrappers to change the behavior of the underlying environment.
+    Wrappers that inherit from this class can modify the :attr:`action_space`, :attr:`observation_space`
+    and :attr:`metadata` attributes, without changing the underlying environment's attributes.
+    Moreover, the behavior of the :meth:`step` and :meth:`reset` methods can be changed by these wrappers.
+
+    Some attributes (:attr:`spec`, :attr:`render_mode`, :attr:`np_random`) will point back to the wrapper's environment
+    (i.e. to the corresponding attributes of :attr:`env`).
+
+    Note:
+        If you inherit from :class:`Wrapper`, don't forget to call ``super().__init__(env)``
+    """
+
+    def __init__(self, env: Env[ObsType, ActType]):
+        """Wraps an environment to allow a modular transformation of the :meth:`step` and :meth:`reset` methods.
+
+        Args:
+            env: The environment to wrap
+        """
+        self.env = env
+        assert isinstance(
+            env, Env
+        ), f"Expected env to be a `gymnasium.Env` but got {type(env)}"
+
+        self._action_space: spaces.Space[WrapperActType] | None = None
+        self._observation_space: spaces.Space[WrapperObsType] | None = None
+        self._metadata: dict[str, Any] | None = None
+
+        self._cached_spec: EnvSpec | None = None
+
+    def step(
+        self, action: WrapperActType
+    ) -> tuple[WrapperObsType, SupportsFloat, bool, bool, dict[str, Any]]:
+        """Uses the :meth:`step` of the :attr:`env` that can be overwritten to change the returned data."""
+        return self.env.step(action)
+
+    def reset(
+        self, *, seed: int | None = None, options: dict[str, Any] | None = None
+    ) -> tuple[WrapperObsType, dict[str, Any]]:
+        """Uses the :meth:`reset` of the :attr:`env` that can be overwritten to change the returned data."""
+        return self.env.reset(seed=seed, options=options)
+
+    def render(self) -> RenderFrame | list[RenderFrame] | None:
+        """Uses the :meth:`render` of the :attr:`env` that can be overwritten to change the returned data."""
+        return self.env.render()
+
+    def close(self):
+        """Closes the wrapper and :attr:`env`."""
+        return self.env.close()
+
+    @property
+    def np_random_seed(self) -> int | None:
+        """Returns the base environment's :attr:`np_random_seed`."""
+        return self.env.np_random_seed
+
+    @property
+    def unwrapped(self) -> Env[ObsType, ActType]:
+        """Returns the base environment of the wrapper.
+
+        This will be the bare :class:`gymnasium.Env` environment, underneath all layers of wrappers.
+        """
+        return self.env.unwrapped
+
+    @property
+    def spec(self) -> EnvSpec | None:
+        """Returns the :attr:`Env` :attr:`spec` attribute with the `WrapperSpec` if the wrapper inherits from `EzPickle`."""
+        if self._cached_spec is not None:
+            return self._cached_spec
+
+        env_spec = self.env.spec
+        if env_spec is not None:
+            # See if the wrapper inherits from `RecordConstructorArgs` then add the kwargs otherwise use `None` for the wrapper kwargs. This will raise an error in `make`
+            if isinstance(self, RecordConstructorArgs):
+                kwargs = getattr(self, "_saved_kwargs")
+                if "env" in kwargs:
+                    kwargs = deepcopy(kwargs)
+                    kwargs.pop("env")
             else:
-                break
-        return [s.__enter__() for s in self]
+                kwargs = None
 
-    def __exit__(self, *args):
-        fs = self.fs
-        [s.__exit__(*args) for s in self]
-        if "r" not in self.mode:
-            while True:
-                if hasattr(fs, "open_many"):
-                    # check for concurrent cache upload
-                    fs.commit_many(self.files)
-                    return
-                if hasattr(fs, "fs") and fs.fs is not None:
-                    fs = fs.fs
-                else:
-                    break
+            from gymnasium.envs.registration import WrapperSpec
 
-    def __getitem__(self, item):
-        out = super().__getitem__(item)
-        if isinstance(item, slice):
-            return OpenFiles(out, mode=self.mode, fs=self.fs)
-        return out
+            wrapper_spec = WrapperSpec(
+                name=self.class_name(),
+                entry_point=f"{self.__module__}:{type(self).__name__}",
+                kwargs=kwargs,
+            )
+
+            # to avoid reference issues we deepcopy the prior environments spec and add the new information
+            try:
+                env_spec = deepcopy(env_spec)
+                env_spec.additional_wrappers += (wrapper_spec,)
+            except Exception as e:
+                gymnasium.logger.warn(
+                    f"An exception occurred ({e}) while copying the environment spec={env_spec}"
+                )
+                return None
+
+        self._cached_spec = env_spec
+        return env_spec
+
+    @classmethod
+    def wrapper_spec(cls, **kwargs: Any) -> WrapperSpec:
+        """Generates a `WrapperSpec` for the wrappers."""
+        from gymnasium.envs.registration import WrapperSpec
+
+        return WrapperSpec(
+            name=cls.class_name(),
+            entry_point=f"{cls.__module__}:{cls.__name__}",
+            kwargs=kwargs,
+        )
+
+    def has_wrapper_attr(self, name: str) -> bool:
+        """Checks if the given attribute is within the wrapper or its environment."""
+        if hasattr(self, name):
+            return True
+        else:
+            return self.env.has_wrapper_attr(name)
+
+    def get_wrapper_attr(self, name: str) -> Any:
+        """Gets an attribute from the wrapper and lower environments if `name` doesn't exist in this object.
+
+        Args:
+            name: The variable name to get
+
+        Returns:
+            The variable with name in wrapper or lower environments
+        """
+        if hasattr(self, name):
+            return getattr(self, name)
+        else:
+            try:
+                return self.env.get_wrapper_attr(name)
+            except AttributeError as e:
+                raise AttributeError(
+                    f"wrapper {self.class_name()} has no attribute {name!r}"
+                ) from e
+
+    def set_wrapper_attr(self, name: str, value: Any, *, force: bool = True) -> bool:
+        """Sets an attribute on this wrapper or lower environment if `name` is already defined.
+
+        Args:
+            name: The variable name
+            value: The new variable value
+            force: Whether to create the attribute on this wrapper if it does not exists on the
+               lower environment instead of raising an exception
+
+        Returns:
+            If the variable has been set in this or a lower wrapper.
+        """
+        if hasattr(self, name):
+            setattr(self, name, value)
+            return True
+        else:
+            already_set = self.env.set_wrapper_attr(name, value, force=False)
+            if already_set:
+                return True
+            elif force:
+                setattr(self, name, value)
+                return True
+            else:
+                return False
+
+    def __str__(self):
+        """Returns the wrapper name and the :attr:`env` representation string."""
+        return f"<{type(self).__name__}{self.env}>"
 
     def __repr__(self):
-        return f"<List of {len(self)} OpenFile instances>"
+        """Returns the string representation of the wrapper."""
+        return str(self)
 
+    @classmethod
+    def class_name(cls) -> str:
+        """Returns the class name of the wrapper."""
+        return cls.__name__
 
-def open_files(
-    urlpath,
-    mode="rb",
-    compression=None,
-    encoding="utf8",
-    errors=None,
-    name_function=None,
-    num=1,
-    protocol=None,
-    newline=None,
-    auto_mkdir=True,
-    expand=True,
-    **kwargs,
-):
-    """Given a path or paths, return a list of ``OpenFile`` objects.
-
-    For writing, a str path must contain the "*" character, which will be filled
-    in by increasing numbers, e.g., "part*" ->  "part1", "part2" if num=2.
-
-    For either reading or writing, can instead provide explicit list of paths.
-
-    Parameters
-    ----------
-    urlpath: string or list
-        Absolute or relative filepath(s). Prefix with a protocol like ``s3://``
-        to read from alternative filesystems. To read from multiple files you
-        can pass a globstring or a list of paths, with the caveat that they
-        must all have the same protocol.
-    mode: 'rb', 'wt', etc.
-    compression: string or None
-        If given, open file using compression codec. Can either be a compression
-        name (a key in ``fsspec.compression.compr``) or "infer" to guess the
-        compression from the filename suffix.
-    encoding: str
-        For text mode only
-    errors: None or str
-        Passed to TextIOWrapper in text mode
-    name_function: function or None
-        if opening a set of files for writing, those files do not yet exist,
-        so we need to generate their names by formatting the urlpath for
-        each sequence number
-    num: int [1]
-        if writing mode, number of files we expect to create (passed to
-        name+function)
-    protocol: str or None
-        If given, overrides the protocol found in the URL.
-    newline: bytes or None
-        Used for line terminator in text mode. If None, uses system default;
-        if blank, uses no translation.
-    auto_mkdir: bool (True)
-        If in write mode, this will ensure the target directory exists before
-        writing, by calling ``fs.mkdirs(exist_ok=True)``.
-    expand: bool
-    **kwargs: dict
-        Extra options that make sense to a particular storage connection, e.g.
-        host, port, username, password, etc.
-
-    Examples
-    --------
-    >>> files = open_files('2015-*-*.csv')  # doctest: +SKIP
-    >>> files = open_files(
-    ...     's3://bucket/2015-*-*.csv.gz', compression='gzip'
-    ... )  # doctest: +SKIP
-
-    Returns
-    -------
-    An ``OpenFiles`` instance, which is a list of ``OpenFile`` objects that can
-    be used as a single context
-
-    Notes
-    -----
-    For a full list of the available protocols and the implementations that
-    they map across to see the latest online documentation:
-
-    - For implementations built into ``fsspec`` see
-      https://filesystem-spec.readthedocs.io/en/latest/api.html#built-in-implementations
-    - For implementations in separate packages see
-      https://filesystem-spec.readthedocs.io/en/latest/api.html#other-known-implementations
-    """
-    fs, fs_token, paths = get_fs_token_paths(
-        urlpath,
-        mode,
-        num=num,
-        name_function=name_function,
-        storage_options=kwargs,
-        protocol=protocol,
-        expand=expand,
-    )
-    if fs.protocol == "file":
-        fs.auto_mkdir = auto_mkdir
-    elif "r" not in mode and auto_mkdir:
-        parents = {fs._parent(path) for path in paths}
-        for parent in parents:
-            try:
-                fs.makedirs(parent, exist_ok=True)
-            except PermissionError:
-                pass
-    return OpenFiles(
-        [
-            OpenFile(
-                fs,
-                path,
-                mode=mode,
-                compression=compression,
-                encoding=encoding,
-                errors=errors,
-                newline=newline,
-            )
-            for path in paths
-        ],
-        mode=mode,
-        fs=fs,
-    )
-
-
-def _un_chain(path, kwargs):
-    # Avoid a circular import
-    from fsspec.implementations.chained import ChainedFileSystem
-
-    if "::" in path:
-        x = re.compile(".*[^a-z]+.*")  # test for non protocol-like single word
-        bits = []
-        for p in path.split("::"):
-            if "://" in p or x.match(p):
-                bits.append(p)
-            else:
-                bits.append(p + "://")
-    else:
-        bits = [path]
-    # [[url, protocol, kwargs], ...]
-    out = []
-    previous_bit = None
-    kwargs = kwargs.copy()
-    for bit in reversed(bits):
-        protocol = kwargs.pop("protocol", None) or split_protocol(bit)[0] or "file"
-        cls = get_filesystem_class(protocol)
-        extra_kwargs = cls._get_kwargs_from_urls(bit)
-        kws = kwargs.pop(protocol, {})
-        if bit is bits[0]:
-            kws.update(kwargs)
-        kw = dict(
-            **{k: v for k, v in extra_kwargs.items() if k not in kws or v != kws[k]},
-            **kws,
-        )
-        bit = cls._strip_protocol(bit)
-        if "target_protocol" not in kw and issubclass(cls, ChainedFileSystem):
-            bit = previous_bit
-        out.append((bit, protocol, kw))
-        previous_bit = bit
-    out.reverse()
-    return out
-
-
-def url_to_fs(url, **kwargs):
-    """
-    Turn fully-qualified and potentially chained URL into filesystem instance
-
-    Parameters
-    ----------
-    url : str
-        The fsspec-compatible URL
-    **kwargs: dict
-        Extra options that make sense to a particular storage connection, e.g.
-        host, port, username, password, etc.
-
-    Returns
-    -------
-    filesystem : FileSystem
-        The new filesystem discovered from ``url`` and created with
-        ``**kwargs``.
-    urlpath : str
-        The file-systems-specific URL for ``url``.
-    """
-    url = stringify_path(url)
-    # non-FS arguments that appear in fsspec.open()
-    # inspect could keep this in sync with open()'s signature
-    known_kwargs = {
-        "compression",
-        "encoding",
-        "errors",
-        "expand",
-        "mode",
-        "name_function",
-        "newline",
-        "num",
-    }
-    kwargs = {k: v for k, v in kwargs.items() if k not in known_kwargs}
-    chain = _un_chain(url, kwargs)
-    inkwargs = {}
-    # Reverse iterate the chain, creating a nested target_* structure
-    for i, ch in enumerate(reversed(chain)):
-        urls, protocol, kw = ch
-        if i == len(chain) - 1:
-            inkwargs = dict(**kw, **inkwargs)
-            continue
-        inkwargs["target_options"] = dict(**kw, **inkwargs)
-        inkwargs["target_protocol"] = protocol
-        inkwargs["fo"] = urls
-    urlpath, protocol, _ = chain[0]
-    fs = filesystem(protocol, **inkwargs)
-    return fs, urlpath
-
-
-DEFAULT_EXPAND = conf.get("open_expand", False)
-
-
-def open(
-    urlpath,
-    mode="rb",
-    compression=None,
-    encoding="utf8",
-    errors=None,
-    protocol=None,
-    newline=None,
-    expand=None,
-    **kwargs,
-):
-    """Given a path or paths, return one ``OpenFile`` object.
-
-    Parameters
-    ----------
-    urlpath: string or list
-        Absolute or relative filepath. Prefix with a protocol like ``s3://``
-        to read from alternative filesystems. Should not include glob
-        character(s).
-    mode: 'rb', 'wt', etc.
-    compression: string or None
-        If given, open file using compression codec. Can either be a compression
-        name (a key in ``fsspec.compression.compr``) or "infer" to guess the
-        compression from the filename suffix.
-    encoding: str
-        For text mode only
-    errors: None or str
-        Passed to TextIOWrapper in text mode
-    protocol: str or None
-        If given, overrides the protocol found in the URL.
-    newline: bytes or None
-        Used for line terminator in text mode. If None, uses system default;
-        if blank, uses no translation.
-    expand: bool or None
-        Whether to regard file paths containing special glob characters as needing
-        expansion (finding the first match) or absolute. Setting False allows using
-        paths which do embed such characters. If None (default), this argument
-        takes its value from the DEFAULT_EXPAND module variable, which takes
-        its initial value from the "open_expand" config value at startup, which will
-        be False if not set.
-    **kwargs: dict
-        Extra options that make sense to a particular storage connection, e.g.
-        host, port, username, password, etc.
-
-    Examples
-    --------
-    >>> openfile = open('2015-01-01.csv')  # doctest: +SKIP
-    >>> openfile = open(
-    ...     's3://bucket/2015-01-01.csv.gz', compression='gzip'
-    ... )  # doctest: +SKIP
-    >>> with openfile as f:
-    ...     df = pd.read_csv(f)  # doctest: +SKIP
-    ...
-
-    Returns
-    -------
-    ``OpenFile`` object.
-
-    Notes
-    -----
-    For a full list of the available protocols and the implementations that
-    they map across to see the latest online documentation:
-
-    - For implementations built into ``fsspec`` see
-      https://filesystem-spec.readthedocs.io/en/latest/api.html#built-in-implementations
-    - For implementations in separate packages see
-      https://filesystem-spec.readthedocs.io/en/latest/api.html#other-known-implementations
-    """
-    expand = DEFAULT_EXPAND if expand is None else expand
-    out = open_files(
-        urlpath=[urlpath],
-        mode=mode,
-        compression=compression,
-        encoding=encoding,
-        errors=errors,
-        protocol=protocol,
-        newline=newline,
-        expand=expand,
-        **kwargs,
-    )
-    if not out:
-        raise FileNotFoundError(urlpath)
-    return out[0]
-
-
-def open_local(
-    url: str | list[str] | Path | list[Path],
-    mode: str = "rb",
-    **storage_options: dict,
-) -> str | list[str]:
-    """Open file(s) which can be resolved to local
-
-    For files which either are local, or get downloaded upon open
-    (e.g., by file caching)
-
-    Parameters
-    ----------
-    url: str or list(str)
-    mode: str
-        Must be read mode
-    storage_options:
-        passed on to FS for or used by open_files (e.g., compression)
-    """
-    if "r" not in mode:
-        raise ValueError("Can only ensure local files when reading")
-    of = open_files(url, mode=mode, **storage_options)
-    if not getattr(of[0].fs, "local_file", False):
-        raise ValueError(
-            "open_local can only be used on a filesystem which"
-            " has attribute local_file=True"
-        )
-    with of as files:
-        paths = [f.name for f in files]
-    if (isinstance(url, str) and not has_magic(url)) or isinstance(url, Path):
-        return paths[0]
-    return paths
-
-
-def get_compression(urlpath, compression):
-    if compression == "infer":
-        compression = infer_compression(urlpath)
-    if compression is not None and compression not in compr:
-        raise ValueError(f"Compression type {compression} not supported")
-    return compression
-
-
-def split_protocol(urlpath):
-    """Return protocol, path pair"""
-    urlpath = stringify_path(urlpath)
-    if "://" in urlpath:
-        protocol, path = urlpath.split("://", 1)
-        if len(protocol) > 1:
-            # excludes Windows paths
-            return protocol, path
-    if urlpath.startswith("data:"):
-        return urlpath.split(":", 1)
-    return None, urlpath
-
-
-def strip_protocol(urlpath):
-    """Return only path part of full URL, according to appropriate backend"""
-    protocol, _ = split_protocol(urlpath)
-    cls = get_filesystem_class(protocol)
-    return cls._strip_protocol(urlpath)
-
-
-def expand_paths_if_needed(paths, mode, num, fs, name_function):
-    """Expand paths if they have a ``*`` in them (write mode) or any of ``*?[]``
-    in them (read mode).
-
-    :param paths: list of paths
-    mode: str
-        Mode in which to open files.
-    num: int
-        If opening in writing mode, number of files we expect to create.
-    fs: filesystem object
-    name_function: callable
-        If opening in writing mode, this callable is used to generate path
-        names. Names are generated for each partition by
-        ``urlpath.replace('*', name_function(partition_index))``.
-    :return: list of paths
-    """
-    expanded_paths = []
-    paths = list(paths)
-
-    if "w" in mode:  # read mode
-        if sum(1 for p in paths if "*" in p) > 1:
-            raise ValueError(
-                "When writing data, only one filename mask can be specified."
-            )
-        num = max(num, len(paths))
-
-        for curr_path in paths:
-            if "*" in curr_path:
-                # expand using name_function
-                expanded_paths.extend(_expand_paths(curr_path, name_function, num))
-            else:
-                expanded_paths.append(curr_path)
-        # if we generated more paths that asked for, trim the list
-        if len(expanded_paths) > num:
-            expanded_paths = expanded_paths[:num]
-
-    else:  # read mode
-        for curr_path in paths:
-            if has_magic(curr_path):
-                # expand using glob
-                expanded_paths.extend(fs.glob(curr_path))
-            else:
-                expanded_paths.append(curr_path)
-
-    return expanded_paths
-
-
-def get_fs_token_paths(
-    urlpath,
-    mode="rb",
-    num=1,
-    name_function=None,
-    storage_options=None,
-    protocol=None,
-    expand=True,
-):
-    """Filesystem, deterministic token, and paths from a urlpath and options.
-
-    Parameters
-    ----------
-    urlpath: string or iterable
-        Absolute or relative filepath, URL (may include protocols like
-        ``s3://``), or globstring pointing to data.
-    mode: str, optional
-        Mode in which to open files.
-    num: int, optional
-        If opening in writing mode, number of files we expect to create.
-    name_function: callable, optional
-        If opening in writing mode, this callable is used to generate path
-        names. Names are generated for each partition by
-        ``urlpath.replace('*', name_function(partition_index))``.
-    storage_options: dict, optional
-        Additional keywords to pass to the filesystem class.
-    protocol: str or None
-        To override the protocol specifier in the URL
-    expand: bool
-        Expand string paths for writing, assuming the path is a directory
-    """
-    if isinstance(urlpath, (list, tuple, set)):
-        if not urlpath:
-            raise ValueError("empty urlpath sequence")
-        urlpath0 = stringify_path(next(iter(urlpath)))
-    else:
-        urlpath0 = stringify_path(urlpath)
-    storage_options = storage_options or {}
-    if protocol:
-        storage_options["protocol"] = protocol
-    chain = _un_chain(urlpath0, storage_options or {})
-    inkwargs = {}
-    # Reverse iterate the chain, creating a nested target_* structure
-    for i, ch in enumerate(reversed(chain)):
-        urls, nested_protocol, kw = ch
-        if i == len(chain) - 1:
-            inkwargs = dict(**kw, **inkwargs)
-            continue
-        inkwargs["target_options"] = dict(**kw, **inkwargs)
-        inkwargs["target_protocol"] = nested_protocol
-        inkwargs["fo"] = urls
-    paths, protocol, _ = chain[0]
-    fs = filesystem(protocol, **inkwargs)
-    if isinstance(urlpath, (list, tuple, set)):
-        pchains = [
-            _un_chain(stringify_path(u), storage_options or {})[0] for u in urlpath
-        ]
-        if len({pc[1] for pc in pchains}) > 1:
-            raise ValueError("Protocol mismatch getting fs from %s", urlpath)
-        paths = [pc[0] for pc in pchains]
-    else:
-        paths = fs._strip_protocol(paths)
-    if isinstance(paths, (list, tuple, set)):
-        if expand:
-            paths = expand_paths_if_needed(paths, mode, num, fs, name_function)
-        elif not isinstance(paths, list):
-            paths = list(paths)
-    else:
-        if ("w" in mode or "x" in mode) and expand:
-            paths = _expand_paths(paths, name_function, num)
-        elif "*" in paths:
-            paths = [f for f in sorted(fs.glob(paths)) if not fs.isdir(f)]
-        else:
-            paths = [paths]
-
-    return fs, fs._fs_token, paths
-
-
-def _expand_paths(path, name_function, num):
-    if isinstance(path, str):
-        if path.count("*") > 1:
-            raise ValueError("Output path spec must contain exactly one '*'.")
-        elif "*" not in path:
-            path = os.path.join(path, "*.part")
-
-        if name_function is None:
-            name_function = build_name_function(num - 1)
-
-        paths = [path.replace("*", name_function(i)) for i in range(num)]
-        if paths != sorted(paths):
-            logger.warning(
-                "In order to preserve order between partitions"
-                " paths created with ``name_function`` should "
-                "sort to partition order"
-            )
-    elif isinstance(path, (tuple, list)):
-        assert len(path) == num
-        paths = list(path)
-    else:
-        raise ValueError(
-            "Path should be either\n"
-            "1. A list of paths: ['foo.json', 'bar.json', ...]\n"
-            "2. A directory: 'foo/\n"
-            "3. A path with a '*' in it: 'foo.*.json'"
-        )
-    return paths
-
-
-class PickleableTextIOWrapper(io.TextIOWrapper):
-    """TextIOWrapper cannot be pickled. This solves it.
-
-    Requires that ``buffer`` be pickleable, which all instances of
-    AbstractBufferedFile are.
-    """
-
-    def __init__(
+    @property
+    def action_space(
         self,
-        buffer,
-        encoding=None,
-        errors=None,
-        newline=None,
-        line_buffering=False,
-        write_through=False,
-    ):
-        self.args = buffer, encoding, errors, newline, line_buffering, write_through
-        super().__init__(*self.args)
+    ) -> spaces.Space[ActType] | spaces.Space[WrapperActType]:
+        """Return the :attr:`Env` :attr:`action_space` unless overwritten then the wrapper :attr:`action_space` is used."""
+        if self._action_space is None:
+            return self.env.action_space
+        return self._action_space
 
-    def __reduce__(self):
-        return PickleableTextIOWrapper, self.args
+    @action_space.setter
+    def action_space(self, space: spaces.Space[WrapperActType]):
+        self._action_space = space
+
+    @property
+    def observation_space(
+        self,
+    ) -> spaces.Space[ObsType] | spaces.Space[WrapperObsType]:
+        """Return the :attr:`Env` :attr:`observation_space` unless overwritten then the wrapper :attr:`observation_space` is used."""
+        if self._observation_space is None:
+            return self.env.observation_space
+        return self._observation_space
+
+    @observation_space.setter
+    def observation_space(self, space: spaces.Space[WrapperObsType]):
+        self._observation_space = space
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        """Returns the :attr:`Env` :attr:`metadata`."""
+        if self._metadata is None:
+            return self.env.metadata
+        return self._metadata
+
+    @metadata.setter
+    def metadata(self, value: dict[str, Any]):
+        self._metadata = value
+
+    @property
+    def render_mode(self) -> str | None:
+        """Returns the :attr:`Env` :attr:`render_mode`."""
+        return self.env.render_mode
+
+    @property
+    def np_random(self) -> np.random.Generator:
+        """Returns the :attr:`Env` :attr:`np_random` attribute."""
+        return self.env.np_random
+
+    @np_random.setter
+    def np_random(self, value: np.random.Generator):
+        self.env.np_random = value
+
+    @property
+    def _np_random(self):
+        """This code will never be run due to __getattr__ being called prior this.
+
+        It seems that @property overwrites the variable (`_np_random`) meaning that __getattr__ gets called with the missing variable.
+        """
+        raise AttributeError(
+            "Can't access `_np_random` of a wrapper, use `.unwrapped._np_random` or `.np_random`."
+        )
+
+
+class ObservationWrapper(Wrapper[WrapperObsType, ActType, ObsType, ActType]):
+    """Modify observations from :meth:`Env.reset` and :meth:`Env.step` using :meth:`observation` function.
+
+    If you would like to apply a function to only the observation before
+    passing it to the learning code, you can simply inherit from :class:`ObservationWrapper` and overwrite the method
+    :meth:`observation` to implement that transformation. The transformation defined in that method must be
+    reflected by the :attr:`env` observation space. Otherwise, you need to specify the new observation space of the
+    wrapper by setting :attr:`self.observation_space` in the :meth:`__init__` method of your wrapper.
+    """
+
+    def __init__(self, env: Env[ObsType, ActType]):
+        """Constructor for the observation wrapper.
+
+        Args:
+            env: Environment to be wrapped.
+        """
+        Wrapper.__init__(self, env)
+
+    def reset(
+        self, *, seed: int | None = None, options: dict[str, Any] | None = None
+    ) -> tuple[WrapperObsType, dict[str, Any]]:
+        """Modifies the :attr:`env` after calling :meth:`reset`, returning a modified observation using :meth:`self.observation`."""
+        obs, info = self.env.reset(seed=seed, options=options)
+        return self.observation(obs), info
+
+    def step(
+        self, action: ActType
+    ) -> tuple[WrapperObsType, SupportsFloat, bool, bool, dict[str, Any]]:
+        """Modifies the :attr:`env` after calling :meth:`step` using :meth:`self.observation` on the returned observations."""
+        observation, reward, terminated, truncated, info = self.env.step(action)
+        return self.observation(observation), reward, terminated, truncated, info
+
+    def observation(self, observation: ObsType) -> WrapperObsType:
+        """Returns a modified observation.
+
+        Args:
+            observation: The :attr:`env` observation
+
+        Returns:
+            The modified observation
+        """
+        raise NotImplementedError
+
+
+class RewardWrapper(Wrapper[ObsType, ActType, ObsType, ActType]):
+    """Superclass of wrappers that can modify the returning reward from a step.
+
+    If you would like to apply a function to the reward that is returned by the base environment before
+    passing it to learning code, you can simply inherit from :class:`RewardWrapper` and overwrite the method
+    :meth:`reward` to implement that transformation.
+    """
+
+    def __init__(self, env: Env[ObsType, ActType]):
+        """Constructor for the Reward wrapper.
+
+        Args:
+            env: Environment to be wrapped.
+        """
+        Wrapper.__init__(self, env)
+
+    def step(
+        self, action: ActType
+    ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
+        """Modifies the :attr:`env` :meth:`step` reward using :meth:`self.reward`."""
+        observation, reward, terminated, truncated, info = self.env.step(action)
+        return observation, self.reward(reward), terminated, truncated, info
+
+    def reward(self, reward: SupportsFloat) -> SupportsFloat:
+        """Returns a modified environment ``reward``.
+
+        Args:
+            reward: The :attr:`env` :meth:`step` reward
+
+        Returns:
+            The modified `reward`
+        """
+        raise NotImplementedError
+
+
+class ActionWrapper(Wrapper[ObsType, WrapperActType, ObsType, ActType]):
+    """Superclass of wrappers that can modify the action before :meth:`step`.
+
+    If you would like to apply a function to the action before passing it to the base environment,
+    you can simply inherit from :class:`ActionWrapper` and overwrite the method :meth:`action` to implement
+    that transformation. The transformation defined in that method must take values in the base environment’s
+    action space. However, its domain might differ from the original action space.
+    In that case, you need to specify the new action space of the wrapper by setting :attr:`action_space` in
+    the :meth:`__init__` method of your wrapper.
+
+    Among others, Gymnasium provides the action wrappers :class:`gymnasium.wrappers.ClipAction` and
+    :class:`gymnasium.wrappers.RescaleAction` for clipping and rescaling actions.
+    """
+
+    def __init__(self, env: Env[ObsType, ActType]):
+        """Constructor for the action wrapper.
+
+        Args:
+            env: Environment to be wrapped.
+        """
+        Wrapper.__init__(self, env)
+
+    def step(
+        self, action: WrapperActType
+    ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
+        """Runs the :attr:`env` :meth:`env.step` using the modified ``action`` from :meth:`self.action`."""
+        return self.env.step(self.action(action))
+
+    def action(self, action: WrapperActType) -> ActType:
+        """Returns a modified action before :meth:`step` is called.
+
+        Args:
+            action: The original :meth:`step` actions
+
+        Returns:
+            The modified actions
+        """
+        raise NotImplementedError
