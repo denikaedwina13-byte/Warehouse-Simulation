@@ -1,18 +1,5 @@
-from . import cloudpickle
-from .cloudpickle import *  # noqa
+from __future__ import annotations
 
-__doc__ = cloudpickle.__doc__
+from contourpy.util._build_config import build_config
 
-__version__ = "3.1.2"
-
-__all__ = [  # noqa
-    "__version__",
-    "Pickler",
-    "CloudPickler",
-    "dumps",
-    "loads",
-    "dump",
-    "load",
-    "register_pickle_by_value",
-    "unregister_pickle_by_value",
-]
+__all__ = ["build_config"]
