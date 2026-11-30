@@ -1,5 +1,5 @@
 import sys
-from .cli import _main as main
+from fontTools.designspaceLib import main
 
 
 if __name__ == "__main__":
