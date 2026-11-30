@@ -1,78 +1,56 @@
 import os
 import argparse
 import logging
-import shutil
-import multiprocessing as mp
-from contextlib import closing
-from functools import partial
-
+from fontTools.misc.cliTools import makeOutputFileName
+from fontTools.ttLib import TTFont
+from fontTools.pens.qu2cuPen import Qu2CuPen
+from fontTools.pens.ttGlyphPen import TTGlyphPen
 import fontTools
-from .ufo import font_to_quadratic, fonts_to_quadratic
-
-ufo_module = None
-try:
-    import ufoLib2 as ufo_module
-except ImportError:
-    try:
-        import defcon as ufo_module
-    except ImportError as e:
-        pass
 
 
-logger = logging.getLogger("fontTools.cu2qu")
+logger = logging.getLogger("fontTools.qu2cu")
 
 
-def _cpu_count():
-    try:
-        return mp.cpu_count()
-    except NotImplementedError:  # pragma: no cover
-        return 1
-
-
-def open_ufo(path):
-    if hasattr(ufo_module.Font, "open"):  # ufoLib2
-        return ufo_module.Font.open(path)
-    return ufo_module.Font(path)  # defcon
-
-
-def _font_to_quadratic(input_path, output_path=None, **kwargs):
-    ufo = open_ufo(input_path)
+def _font_to_cubic(input_path, output_path=None, **kwargs):
+    font = TTFont(input_path)
     logger.info("Converting curves for %s", input_path)
-    if font_to_quadratic(ufo, **kwargs):
-        logger.info("Saving %s", output_path)
-        if output_path:
-            ufo.save(output_path)
-        else:
-            ufo.save()  # save in-place
-    elif output_path:
-        _copytree(input_path, output_path)
 
+    stats = {} if kwargs["dump_stats"] else None
+    qu2cu_kwargs = {
+        "stats": stats,
+        "max_err": kwargs["max_err_em"] * font["head"].unitsPerEm,
+        "all_cubic": kwargs["all_cubic"],
+    }
 
-def _samepath(path1, path2):
-    # TODO on python3+, there's os.path.samefile
-    path1 = os.path.normcase(os.path.abspath(os.path.realpath(path1)))
-    path2 = os.path.normcase(os.path.abspath(os.path.realpath(path2)))
-    return path1 == path2
+    assert "gvar" not in font, "Cannot convert variable font"
+    glyphSet = font.getGlyphSet()
+    glyphOrder = font.getGlyphOrder()
+    glyf = font["glyf"]
+    for glyphName in glyphOrder:
+        glyph = glyphSet[glyphName]
+        ttpen = TTGlyphPen(glyphSet)
+        pen = Qu2CuPen(ttpen, **qu2cu_kwargs)
+        glyph.draw(pen)
+        glyf[glyphName] = ttpen.glyph(dropImpliedOnCurves=True)
 
+    font["head"].glyphDataFormat = 1
 
-def _copytree(input_path, output_path):
-    if _samepath(input_path, output_path):
-        logger.debug("input and output paths are the same file; skipped copy")
-        return
-    if os.path.exists(output_path):
-        shutil.rmtree(output_path)
-    shutil.copytree(input_path, output_path)
+    if kwargs["dump_stats"]:
+        logger.info("Stats: %s", stats)
+
+    logger.info("Saving %s", output_path)
+    font.save(output_path)
 
 
 def _main(args=None):
-    """Convert a UFO font from cubic to quadratic curves"""
-    parser = argparse.ArgumentParser(prog="cu2qu")
+    """Convert an OpenType font from quadratic to cubic curves"""
+    parser = argparse.ArgumentParser(prog="qu2cu")
     parser.add_argument("--version", action="version", version=fontTools.__version__)
     parser.add_argument(
         "infiles",
         nargs="+",
         metavar="INPUT",
-        help="one or more input UFO source file(s).",
+        help="one or more input TTF source file(s).",
     )
     parser.add_argument("-v", "--verbose", action="count", default=0)
     parser.add_argument(
@@ -80,39 +58,15 @@ def _main(args=None):
         "--conversion-error",
         type=float,
         metavar="ERROR",
-        default=None,
+        default=0.001,
         help="maxiumum approximation error measured in EM (default: 0.001)",
     )
     parser.add_argument(
-        "-m",
-        "--mixed",
+        "-c",
+        "--all-cubic",
         default=False,
         action="store_true",
-        help="whether to used mixed quadratic and cubic curves",
-    )
-    parser.add_argument(
-        "--keep-direction",
-        dest="reverse_direction",
-        action="store_false",
-        help="do not reverse the contour direction",
-    )
-
-    mode_parser = parser.add_mutually_exclusive_group()
-    mode_parser.add_argument(
-        "-i",
-        "--interpolatable",
-        action="store_true",
-        help="whether curve conversion should keep interpolation compatibility",
-    )
-    mode_parser.add_argument(
-        "-j",
-        "--jobs",
-        type=int,
-        nargs="?",
-        default=1,
-        const=_cpu_count(),
-        metavar="N",
-        help="Convert using N multiple processes (default: %(default)s)",
+        help="whether to only use cubic curves",
     )
 
     output_parser = parser.add_mutually_exclusive_group()
@@ -121,23 +75,17 @@ def _main(args=None):
         "--output-file",
         default=None,
         metavar="OUTPUT",
-        help=(
-            "output filename for the converted UFO. By default fonts are "
-            "modified in place. This only works with a single input."
-        ),
+        help=("output filename for the converted TTF."),
     )
     output_parser.add_argument(
         "-d",
         "--output-dir",
         default=None,
         metavar="DIRECTORY",
-        help="output directory where to save converted UFOs",
+        help="output directory where to save converted TTFs",
     )
 
     options = parser.parse_args(args)
-
-    if ufo_module is None:
-        parser.error("Either ufoLib2 or defcon are required to run this script.")
 
     if not options.verbose:
         level = "WARNING"
@@ -162,37 +110,16 @@ def _main(args=None):
     elif options.output_file:
         output_paths = [options.output_file]
     else:
-        # save in-place
-        output_paths = [None] * len(options.infiles)
+        output_paths = [
+            makeOutputFileName(p, overWrite=True, suffix=".cubic")
+            for p in options.infiles
+        ]
 
     kwargs = dict(
         dump_stats=options.verbose > 0,
         max_err_em=options.conversion_error,
-        reverse_direction=options.reverse_direction,
-        all_quadratic=False if options.mixed else True,
+        all_cubic=options.all_cubic,
     )
 
-    if options.interpolatable:
-        logger.info("Converting curves compatibly")
-        ufos = [open_ufo(infile) for infile in options.infiles]
-        if fonts_to_quadratic(ufos, **kwargs):
-            for ufo, output_path in zip(ufos, output_paths):
-                logger.info("Saving %s", output_path)
-                if output_path:
-                    ufo.save(output_path)
-                else:
-                    ufo.save()
-        else:
-            for input_path, output_path in zip(options.infiles, output_paths):
-                if output_path:
-                    _copytree(input_path, output_path)
-    else:
-        jobs = min(len(options.infiles), options.jobs) if options.jobs > 1 else 1
-        if jobs > 1:
-            func = partial(_font_to_quadratic, **kwargs)
-            logger.info("Running %d parallel processes", jobs)
-            with closing(mp.Pool(jobs)) as pool:
-                pool.starmap(func, zip(options.infiles, output_paths))
-        else:
-            for input_path, output_path in zip(options.infiles, output_paths):
-                _font_to_quadratic(input_path, output_path, **kwargs)
+    for input_path, output_path in zip(options.infiles, output_paths):
+        _font_to_cubic(input_path, output_path, **kwargs)

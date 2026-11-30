@@ -1,1808 +1,3465 @@
-from fontTools.misc import sstruct
-from fontTools.misc.textTools import Tag, tostr, binary2num, safeEval
-from fontTools.feaLib.error import FeatureLibError
-from fontTools.feaLib.lookupDebugInfo import (
-    LookupDebugInfo,
-    LOOKUP_DEBUG_INFO_KEY,
-    LOOKUP_DEBUG_ENV_VAR,
+from __future__ import annotations
+
+from collections import namedtuple, OrderedDict
+import itertools
+from typing import Dict, Union
+from fontTools.misc.fixedTools import fixedToFloat
+from fontTools.misc.roundTools import otRound
+from fontTools import ttLib
+from fontTools.ttLib.tables import otTables as ot
+from fontTools.ttLib.tables.otBase import (
+    ValueRecord,
+    valueRecordFormatDict,
+    OTLOffsetOverflowError,
+    OTTableWriter,
 )
-from fontTools.feaLib.parser import Parser
-from fontTools.feaLib.ast import FeatureFile
-from fontTools.feaLib.variableScalar import VariableScalar
-from fontTools.otlLib import builder as otl
-from fontTools.otlLib.maxContextCalc import maxCtxFont
-from fontTools.ttLib import newTable, getTableModule
-from fontTools.ttLib.tables import otBase, otTables
-from fontTools.otlLib.builder import (
-    AlternateSubstBuilder,
-    ChainContextPosBuilder,
-    ChainContextSubstBuilder,
-    LigatureSubstBuilder,
-    MultipleSubstBuilder,
-    CursivePosBuilder,
-    MarkBasePosBuilder,
-    MarkLigPosBuilder,
-    MarkMarkPosBuilder,
-    ReverseChainSingleSubstBuilder,
-    SingleSubstBuilder,
-    ClassPairPosSubtableBuilder,
-    PairPosBuilder,
-    SinglePosBuilder,
-    ChainContextualRule,
-    AnySubstBuilder,
+from fontTools.ttLib.ttFont import TTFont
+from fontTools.feaLib.ast import STATNameStatement
+from fontTools.otlLib.optimize.gpos import (
+    _compression_level_from_env,
+    compact_lookup,
 )
 from fontTools.otlLib.error import OpenTypeLibError
-from fontTools.varLib.errors import VarLibError
-from fontTools.varLib.varStore import OnlineVarStoreBuilder
-from fontTools.varLib.builder import buildVarDevTable
-from fontTools.varLib.featureVars import addFeatureVariationsRaw
-from fontTools.varLib.models import normalizeValue, piecewiseLinearMap
-from collections import defaultdict
-import copy
-import itertools
-from io import StringIO
+from fontTools.misc.loggingTools import deprecateFunction
+from functools import reduce
 import logging
-import warnings
-import os
+import copy
 
 
 log = logging.getLogger(__name__)
 
 
-def addOpenTypeFeatures(font, featurefile, tables=None, debug=False):
-    """Add features from a file to a font. Note that this replaces any features
-    currently present.
+def buildCoverage(glyphs, glyphMap):
+    """Builds a coverage table.
+
+    Coverage tables (as defined in the `OpenType spec <https://docs.microsoft.com/en-gb/typography/opentype/spec/chapter2#coverage-table>`__)
+    are used in all OpenType Layout lookups apart from the Extension type, and
+    define the glyphs involved in a layout subtable. This allows shaping engines
+    to compare the glyph stream with the coverage table and quickly determine
+    whether a subtable should be involved in a shaping operation.
+
+    This function takes a list of glyphs and a glyphname-to-ID map, and
+    returns a ``Coverage`` object representing the coverage table.
+
+    Example::
+
+        glyphMap = font.getReverseGlyphMap()
+        glyphs = [ "A", "B", "C" ]
+        coverage = buildCoverage(glyphs, glyphMap)
 
     Args:
-        font (feaLib.ttLib.TTFont): The font object.
-        featurefile: Either a path or file object (in which case we
-            parse it into an AST), or a pre-parsed AST instance.
-        tables: If passed, restrict the set of affected tables to those in the
-            list.
-        debug: Whether to add source debugging information to the font in the
-            ``Debg`` table
+        glyphs: a sequence of glyph names.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
 
+    Returns:
+        An ``otTables.Coverage`` object or ``None`` if there are no glyphs
+        supplied.
     """
-    builder = Builder(font, featurefile)
-    builder.build(tables=tables, debug=debug)
+
+    if not glyphs:
+        return None
+    self = ot.Coverage()
+    try:
+        self.glyphs = sorted(set(glyphs), key=glyphMap.__getitem__)
+    except KeyError as e:
+        raise ValueError(f"Could not find glyph {e} in font") from e
+
+    return self
 
 
-def addOpenTypeFeaturesFromString(
-    font, features, filename=None, tables=None, debug=False
-):
-    """Add features from a string to a font. Note that this replaces any
-    features currently present.
+LOOKUP_FLAG_RIGHT_TO_LEFT = 0x0001
+LOOKUP_FLAG_IGNORE_BASE_GLYPHS = 0x0002
+LOOKUP_FLAG_IGNORE_LIGATURES = 0x0004
+LOOKUP_FLAG_IGNORE_MARKS = 0x0008
+LOOKUP_FLAG_USE_MARK_FILTERING_SET = 0x0010
+
+
+def buildLookup(subtables, flags=0, markFilterSet=None, table=None, extension=False):
+    """Turns a collection of rules into a lookup.
+
+    A Lookup (as defined in the `OpenType Spec <https://docs.microsoft.com/en-gb/typography/opentype/spec/chapter2#lookupTbl>`__)
+    wraps the individual rules in a layout operation (substitution or
+    positioning) in a data structure expressing their overall lookup type -
+    for example, single substitution, mark-to-base attachment, and so on -
+    as well as the lookup flags and any mark filtering sets. You may import
+    the following constants to express lookup flags:
+
+    - ``LOOKUP_FLAG_RIGHT_TO_LEFT``
+    - ``LOOKUP_FLAG_IGNORE_BASE_GLYPHS``
+    - ``LOOKUP_FLAG_IGNORE_LIGATURES``
+    - ``LOOKUP_FLAG_IGNORE_MARKS``
+    - ``LOOKUP_FLAG_USE_MARK_FILTERING_SET``
 
     Args:
-        font (feaLib.ttLib.TTFont): The font object.
-        features: A string containing feature code.
-        filename: The directory containing ``filename`` is used as the root of
-            relative ``include()`` paths; if ``None`` is provided, the current
-            directory is assumed.
-        tables: If passed, restrict the set of affected tables to those in the
-            list.
-        debug: Whether to add source debugging information to the font in the
-            ``Debg`` table
+        subtables: A list of layout subtable objects (e.g.
+            ``MultipleSubst``, ``PairPos``, etc.) or ``None``.
+        flags (int): This lookup's flags.
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+        table (str): The name of the table this lookup belongs to, e.g. "GPOS" or "GSUB".
+        extension (bool): ``True`` if this is an extension lookup, ``False`` otherwise.
 
+    Returns:
+        An ``otTables.Lookup`` object or ``None`` if there are no subtables
+        supplied.
     """
-
-    featurefile = StringIO(tostr(features))
-    if filename:
-        featurefile.name = filename
-    addOpenTypeFeatures(font, featurefile, tables=tables, debug=debug)
-
-
-class Builder(object):
-    supportedTables = frozenset(
-        Tag(tag)
-        for tag in [
-            "BASE",
-            "GDEF",
-            "GPOS",
-            "GSUB",
-            "OS/2",
-            "head",
-            "hhea",
-            "name",
-            "vhea",
-            "STAT",
-        ]
+    if subtables is None:
+        return None
+    subtables = [st for st in subtables if st is not None]
+    if not subtables:
+        return None
+    assert all(
+        t.LookupType == subtables[0].LookupType for t in subtables
+    ), "all subtables must have the same LookupType; got %s" % repr(
+        [t.LookupType for t in subtables]
     )
 
-    def __init__(self, font, featurefile):
+    if extension:
+        assert table in ("GPOS", "GSUB")
+        lookupType = 7 if table == "GSUB" else 9
+        extSubTableClass = ot.lookupTypes[table][lookupType]
+        for i, st in enumerate(subtables):
+            subtables[i] = extSubTableClass()
+            subtables[i].Format = 1
+            subtables[i].ExtSubTable = st
+            subtables[i].ExtensionLookupType = st.LookupType
+    else:
+        lookupType = subtables[0].LookupType
+
+    self = ot.Lookup()
+    self.LookupType = lookupType
+    self.LookupFlag = flags
+    self.SubTable = subtables
+    self.SubTableCount = len(self.SubTable)
+    if markFilterSet is not None:
+        self.LookupFlag |= LOOKUP_FLAG_USE_MARK_FILTERING_SET
+        assert isinstance(markFilterSet, int), markFilterSet
+        self.MarkFilteringSet = markFilterSet
+    else:
+        assert (self.LookupFlag & LOOKUP_FLAG_USE_MARK_FILTERING_SET) == 0, (
+            "if markFilterSet is None, flags must not set "
+            "LOOKUP_FLAG_USE_MARK_FILTERING_SET; flags=0x%04x" % flags
+        )
+    return self
+
+
+class LookupBuilder(object):
+    SUBTABLE_BREAK_ = "SUBTABLE_BREAK"
+
+    def __init__(self, font, location, table, lookup_type, extension=False):
         self.font = font
-        # 'featurefile' can be either a path or file object (in which case we
-        # parse it into an AST), or a pre-parsed AST instance
-        if isinstance(featurefile, FeatureFile):
-            self.parseTree, self.file = featurefile, None
-        else:
-            self.parseTree, self.file = None, featurefile
         self.glyphMap = font.getReverseGlyphMap()
-        self.varstorebuilder = None
-        if "fvar" in font:
-            self.axes = font["fvar"].axes
-            self.varstorebuilder = OnlineVarStoreBuilder(
-                [ax.axisTag for ax in self.axes]
-            )
-        self.default_language_systems_ = set()
-        self.script_ = None
-        self.lookupflag_ = 0
-        self.lookupflag_markFilterSet_ = None
-        self.use_extension_ = False
-        self.language_systems = set()
-        self.seen_non_DFLT_script_ = False
-        self.named_lookups_ = {}
-        self.cur_lookup_ = None
-        self.cur_lookup_name_ = None
-        self.cur_feature_name_ = None
-        self.lookups_ = []
-        self.lookup_locations = {"GSUB": {}, "GPOS": {}}
-        self.features_ = {}  # ('latn', 'DEU ', 'smcp') --> [LookupBuilder*]
-        self.required_features_ = {}  # ('latn', 'DEU ') --> 'scmp'
-        self.feature_variations_ = {}
-        # for feature 'aalt'
-        self.aalt_features_ = []  # [(location, featureName)*], for 'aalt'
-        self.aalt_location_ = None
-        self.aalt_alternates_ = {}
-        self.aalt_use_extension_ = False
-        # for 'featureNames'
-        self.featureNames_ = set()
-        self.featureNames_ids_ = {}
-        # for 'cvParameters'
-        self.cv_parameters_ = set()
-        self.cv_parameters_ids_ = {}
-        self.cv_num_named_params_ = {}
-        self.cv_characters_ = defaultdict(list)
-        # for feature 'size'
-        self.size_parameters_ = None
-        # for table 'head'
-        self.fontRevision_ = None  # 2.71
-        # for table 'name'
-        self.names_ = []
-        # for table 'BASE'
-        self.base_horiz_axis_ = None
-        self.base_vert_axis_ = None
-        # for table 'GDEF'
-        self.attachPoints_ = {}  # "a" --> {3, 7}
-        self.ligCaretCoords_ = {}  # "f_f_i" --> {300, 600}
-        self.ligCaretPoints_ = {}  # "f_f_i" --> {3, 7}
-        self.glyphClassDefs_ = {}  # "fi" --> (2, (file, line, column))
-        self.markAttach_ = {}  # "acute" --> (4, (file, line, column))
-        self.markAttachClassID_ = {}  # frozenset({"acute", "grave"}) --> 4
-        self.markFilterSets_ = {}  # frozenset({"acute", "grave"}) --> 4
-        # for table 'OS/2'
-        self.os2_ = {}
-        # for table 'hhea'
-        self.hhea_ = {}
-        # for table 'vhea'
-        self.vhea_ = {}
-        # for table 'STAT'
-        self.stat_ = {}
-        # for conditionsets
-        self.conditionsets_ = {}
-        # We will often use exactly the same locations (i.e. the font's masters)
-        # for a large number of variable scalars. Instead of creating a model
-        # for each, let's share the models.
-        self.model_cache = {}
+        self.location = location
+        self.table, self.lookup_type = table, lookup_type
+        self.lookupflag = 0
+        self.markFilterSet = None
+        self.lookup_index = None  # assigned when making final tables
+        self.extension = extension
+        assert table in ("GPOS", "GSUB")
 
-    def build(self, tables=None, debug=False):
-        if self.parseTree is None:
-            self.parseTree = Parser(self.file, self.glyphMap).parse()
-        self.parseTree.build(self)
-        # by default, build all the supported tables
-        if tables is None:
-            tables = self.supportedTables
-        else:
-            tables = frozenset(tables)
-            unsupported = tables - self.supportedTables
-            if unsupported:
-                unsupported_string = ", ".join(sorted(unsupported))
-                raise NotImplementedError(
-                    "The following tables were requested but are unsupported: "
-                    f"{unsupported_string}."
-                )
-        if "GSUB" in tables:
-            self.build_feature_aalt_()
-        if "head" in tables:
-            self.build_head()
-        if "hhea" in tables:
-            self.build_hhea()
-        if "vhea" in tables:
-            self.build_vhea()
-        if "name" in tables:
-            self.build_name()
-        if "OS/2" in tables:
-            self.build_OS_2()
-        if "STAT" in tables:
-            self.build_STAT()
-        for tag in ("GPOS", "GSUB"):
-            if tag not in tables:
-                continue
-            table = self.makeTable(tag)
-            if self.feature_variations_:
-                self.makeFeatureVariations(table, tag)
-            if (
-                table.ScriptList.ScriptCount > 0
-                or table.FeatureList.FeatureCount > 0
-                or table.LookupList.LookupCount > 0
-            ):
-                fontTable = self.font[tag] = newTable(tag)
-                fontTable.table = table
-            elif tag in self.font:
-                del self.font[tag]
-        if any(tag in self.font for tag in ("GPOS", "GSUB")) and "OS/2" in self.font:
-            self.font["OS/2"].usMaxContext = maxCtxFont(self.font)
-        if "GDEF" in tables:
-            gdef = self.buildGDEF()
-            if gdef:
-                self.font["GDEF"] = gdef
-            elif "GDEF" in self.font:
-                del self.font["GDEF"]
-        if "BASE" in tables:
-            base = self.buildBASE()
-            if base:
-                self.font["BASE"] = base
-            elif "BASE" in self.font:
-                del self.font["BASE"]
-        if debug or os.environ.get(LOOKUP_DEBUG_ENV_VAR):
-            self.buildDebg()
-
-    def get_chained_lookup_(self, location, builder_class):
-        result = builder_class(self.font, location)
-        result.lookupflag = self.lookupflag_
-        result.markFilterSet = self.lookupflag_markFilterSet_
-        result.extension = self.use_extension_
-        self.lookups_.append(result)
-        return result
-
-    def add_lookup_to_feature_(self, lookup, feature_name):
-        for script, lang in self.language_systems:
-            key = (script, lang, feature_name)
-            self.features_.setdefault(key, []).append(lookup)
-
-    def get_lookup_(self, location, builder_class, mapping=None):
-        if (
-            self.cur_lookup_
-            and type(self.cur_lookup_) == builder_class
-            and self.cur_lookup_.lookupflag == self.lookupflag_
-            and self.cur_lookup_.markFilterSet == self.lookupflag_markFilterSet_
-            and self.cur_lookup_.can_add_mapping(mapping)
-        ):
-            return self.cur_lookup_
-        if self.cur_lookup_name_ and self.cur_lookup_:
-            raise FeatureLibError(
-                "Within a named lookup block, all rules must be of "
-                "the same lookup type and flag",
-                location,
-            )
-        self.cur_lookup_ = builder_class(self.font, location)
-        self.cur_lookup_.lookupflag = self.lookupflag_
-        self.cur_lookup_.markFilterSet = self.lookupflag_markFilterSet_
-        self.cur_lookup_.extension = self.use_extension_
-        self.lookups_.append(self.cur_lookup_)
-        if self.cur_lookup_name_:
-            # We are starting a lookup rule inside a named lookup block.
-            self.named_lookups_[self.cur_lookup_name_] = self.cur_lookup_
-        if self.cur_feature_name_:
-            # We are starting a lookup rule inside a feature. This includes
-            # lookup rules inside named lookups inside features.
-            self.add_lookup_to_feature_(self.cur_lookup_, self.cur_feature_name_)
-        return self.cur_lookup_
-
-    def build_feature_aalt_(self):
-        if not self.aalt_features_ and not self.aalt_alternates_:
-            return
-        # > alternate glyphs will be sorted in the order that the source features
-        # > are named in the aalt definition, not the order of the feature definitions
-        # > in the file. Alternates defined explicitly ... will precede all others.
-        # https://github.com/fonttools/fonttools/issues/836
-        alternates = {g: list(a) for g, a in self.aalt_alternates_.items()}
-        for location, name in self.aalt_features_ + [(None, "aalt")]:
-            feature = [
-                (script, lang, feature, lookups)
-                for (script, lang, feature), lookups in self.features_.items()
-                if feature == name
-            ]
-            # "aalt" does not have to specify its own lookups, but it might.
-            if not feature and name != "aalt":
-                warnings.warn("%s: Feature %s has not been defined" % (location, name))
-                continue
-            for script, lang, feature, lookups in feature:
-                for lookuplist in lookups:
-                    if not isinstance(lookuplist, list):
-                        lookuplist = [lookuplist]
-                    for lookup in lookuplist:
-                        for glyph, alts in lookup.getAlternateGlyphs().items():
-                            alts_for_glyph = alternates.setdefault(glyph, [])
-                            alts_for_glyph.extend(
-                                g for g in alts if g not in alts_for_glyph
-                            )
-        single = {
-            glyph: repl[0] for glyph, repl in alternates.items() if len(repl) == 1
-        }
-        multi = {glyph: repl for glyph, repl in alternates.items() if len(repl) > 1}
-        if not single and not multi:
-            return
-        self.features_ = {
-            (script, lang, feature): lookups
-            for (script, lang, feature), lookups in self.features_.items()
-            if feature != "aalt"
-        }
-        old_lookups = self.lookups_
-        self.lookups_ = []
-        self.start_feature(self.aalt_location_, "aalt", self.aalt_use_extension_)
-        if single:
-            single_lookup = self.get_lookup_(location, SingleSubstBuilder)
-            single_lookup.mapping = single
-        if multi:
-            multi_lookup = self.get_lookup_(location, AlternateSubstBuilder)
-            multi_lookup.alternates = multi
-        self.end_feature()
-        self.lookups_.extend(old_lookups)
-
-    def build_head(self):
-        if not self.fontRevision_:
-            return
-        table = self.font.get("head")
-        if not table:  # this only happens for unit tests
-            table = self.font["head"] = newTable("head")
-            table.decompile(b"\0" * 54, self.font)
-            table.tableVersion = 1.0
-            table.magicNumber = 0x5F0F3CF5
-            table.created = table.modified = 3406620153  # 2011-12-13 11:22:33
-        table.fontRevision = self.fontRevision_
-
-    def build_hhea(self):
-        if not self.hhea_:
-            return
-        table = self.font.get("hhea")
-        if not table:  # this only happens for unit tests
-            table = self.font["hhea"] = newTable("hhea")
-            table.decompile(b"\0" * 36, self.font)
-            table.tableVersion = 0x00010000
-        if "caretoffset" in self.hhea_:
-            table.caretOffset = self.hhea_["caretoffset"]
-        if "ascender" in self.hhea_:
-            table.ascent = self.hhea_["ascender"]
-        if "descender" in self.hhea_:
-            table.descent = self.hhea_["descender"]
-        if "linegap" in self.hhea_:
-            table.lineGap = self.hhea_["linegap"]
-
-    def build_vhea(self):
-        if not self.vhea_:
-            return
-        table = self.font.get("vhea")
-        if not table:  # this only happens for unit tests
-            table = self.font["vhea"] = newTable("vhea")
-            table.decompile(b"\0" * 36, self.font)
-            table.tableVersion = 0x00011000
-        if "verttypoascender" in self.vhea_:
-            table.ascent = self.vhea_["verttypoascender"]
-        if "verttypodescender" in self.vhea_:
-            table.descent = self.vhea_["verttypodescender"]
-        if "verttypolinegap" in self.vhea_:
-            table.lineGap = self.vhea_["verttypolinegap"]
-
-    def get_user_name_id(self, table):
-        # Try to find first unused font-specific name id
-        nameIDs = [name.nameID for name in table.names]
-        for user_name_id in range(256, 32767):
-            if user_name_id not in nameIDs:
-                return user_name_id
-
-    def buildFeatureParams(self, tag):
-        params = None
-        if tag == "size":
-            params = otTables.FeatureParamsSize()
-            (
-                params.DesignSize,
-                params.SubfamilyID,
-                params.RangeStart,
-                params.RangeEnd,
-            ) = self.size_parameters_
-            if tag in self.featureNames_ids_:
-                params.SubfamilyNameID = self.featureNames_ids_[tag]
-            else:
-                params.SubfamilyNameID = 0
-        elif tag in self.featureNames_:
-            if not self.featureNames_ids_:
-                # name table wasn't selected among the tables to build; skip
-                pass
-            else:
-                assert tag in self.featureNames_ids_
-                params = otTables.FeatureParamsStylisticSet()
-                params.Version = 0
-                params.UINameID = self.featureNames_ids_[tag]
-        elif tag in self.cv_parameters_:
-            params = otTables.FeatureParamsCharacterVariants()
-            params.Format = 0
-            params.FeatUILabelNameID = self.cv_parameters_ids_.get(
-                (tag, "FeatUILabelNameID"), 0
-            )
-            params.FeatUITooltipTextNameID = self.cv_parameters_ids_.get(
-                (tag, "FeatUITooltipTextNameID"), 0
-            )
-            params.SampleTextNameID = self.cv_parameters_ids_.get(
-                (tag, "SampleTextNameID"), 0
-            )
-            params.NumNamedParameters = self.cv_num_named_params_.get(tag, 0)
-            params.FirstParamUILabelNameID = self.cv_parameters_ids_.get(
-                (tag, "ParamUILabelNameID_0"), 0
-            )
-            params.CharCount = len(self.cv_characters_[tag])
-            params.Character = self.cv_characters_[tag]
-        return params
-
-    def build_name(self):
-        if not self.names_:
-            return
-        table = self.font.get("name")
-        if not table:  # this only happens for unit tests
-            table = self.font["name"] = newTable("name")
-            table.names = []
-        for name in self.names_:
-            nameID, platformID, platEncID, langID, string = name
-            # For featureNames block, nameID is 'feature tag'
-            # For cvParameters blocks, nameID is ('feature tag', 'block name')
-            if not isinstance(nameID, int):
-                tag = nameID
-                if tag in self.featureNames_:
-                    if tag not in self.featureNames_ids_:
-                        self.featureNames_ids_[tag] = self.get_user_name_id(table)
-                        assert self.featureNames_ids_[tag] is not None
-                    nameID = self.featureNames_ids_[tag]
-                elif tag[0] in self.cv_parameters_:
-                    if tag not in self.cv_parameters_ids_:
-                        self.cv_parameters_ids_[tag] = self.get_user_name_id(table)
-                        assert self.cv_parameters_ids_[tag] is not None
-                    nameID = self.cv_parameters_ids_[tag]
-            table.setName(string, nameID, platformID, platEncID, langID)
-        table.names.sort()
-
-    def build_OS_2(self):
-        if not self.os2_:
-            return
-        table = self.font.get("OS/2")
-        if not table:  # this only happens for unit tests
-            table = self.font["OS/2"] = newTable("OS/2")
-            data = b"\0" * sstruct.calcsize(getTableModule("OS/2").OS2_format_0)
-            table.decompile(data, self.font)
-        version = 0
-        if "fstype" in self.os2_:
-            table.fsType = self.os2_["fstype"]
-        if "panose" in self.os2_:
-            panose = getTableModule("OS/2").Panose()
-            (
-                panose.bFamilyType,
-                panose.bSerifStyle,
-                panose.bWeight,
-                panose.bProportion,
-                panose.bContrast,
-                panose.bStrokeVariation,
-                panose.bArmStyle,
-                panose.bLetterForm,
-                panose.bMidline,
-                panose.bXHeight,
-            ) = self.os2_["panose"]
-            table.panose = panose
-        if "typoascender" in self.os2_:
-            table.sTypoAscender = self.os2_["typoascender"]
-        if "typodescender" in self.os2_:
-            table.sTypoDescender = self.os2_["typodescender"]
-        if "typolinegap" in self.os2_:
-            table.sTypoLineGap = self.os2_["typolinegap"]
-        if "winascent" in self.os2_:
-            table.usWinAscent = self.os2_["winascent"]
-        if "windescent" in self.os2_:
-            table.usWinDescent = self.os2_["windescent"]
-        if "vendor" in self.os2_:
-            table.achVendID = safeEval("'''" + self.os2_["vendor"] + "'''")
-        if "weightclass" in self.os2_:
-            table.usWeightClass = self.os2_["weightclass"]
-        if "widthclass" in self.os2_:
-            table.usWidthClass = self.os2_["widthclass"]
-        if "unicoderange" in self.os2_:
-            table.setUnicodeRanges(self.os2_["unicoderange"])
-        if "codepagerange" in self.os2_:
-            pages = self.build_codepages_(self.os2_["codepagerange"])
-            table.ulCodePageRange1, table.ulCodePageRange2 = pages
-            version = 1
-        if "xheight" in self.os2_:
-            table.sxHeight = self.os2_["xheight"]
-            version = 2
-        if "capheight" in self.os2_:
-            table.sCapHeight = self.os2_["capheight"]
-            version = 2
-        if "loweropsize" in self.os2_:
-            table.usLowerOpticalPointSize = self.os2_["loweropsize"]
-            version = 5
-        if "upperopsize" in self.os2_:
-            table.usUpperOpticalPointSize = self.os2_["upperopsize"]
-            version = 5
-
-        def checkattr(table, attrs):
-            for attr in attrs:
-                if not hasattr(table, attr):
-                    setattr(table, attr, 0)
-
-        table.version = max(version, table.version)
-        # this only happens for unit tests
-        if version >= 1:
-            checkattr(table, ("ulCodePageRange1", "ulCodePageRange2"))
-        if version >= 2:
-            checkattr(
-                table,
-                (
-                    "sxHeight",
-                    "sCapHeight",
-                    "usDefaultChar",
-                    "usBreakChar",
-                    "usMaxContext",
-                ),
-            )
-        if version >= 5:
-            checkattr(table, ("usLowerOpticalPointSize", "usUpperOpticalPointSize"))
-
-    def setElidedFallbackName(self, value, location):
-        # ElidedFallbackName is a convenience method for setting
-        # ElidedFallbackNameID so only one can be allowed
-        for token in ("ElidedFallbackName", "ElidedFallbackNameID"):
-            if token in self.stat_:
-                raise FeatureLibError(
-                    f"{token} is already set.",
-                    location,
-                )
-        if isinstance(value, int):
-            self.stat_["ElidedFallbackNameID"] = value
-        elif isinstance(value, list):
-            self.stat_["ElidedFallbackName"] = value
-        else:
-            raise AssertionError(value)
-
-    def addDesignAxis(self, designAxis, location):
-        if "DesignAxes" not in self.stat_:
-            self.stat_["DesignAxes"] = []
-        if designAxis.tag in (r.tag for r in self.stat_["DesignAxes"]):
-            raise FeatureLibError(
-                f'DesignAxis already defined for tag "{designAxis.tag}".',
-                location,
-            )
-        if designAxis.axisOrder in (r.axisOrder for r in self.stat_["DesignAxes"]):
-            raise FeatureLibError(
-                f"DesignAxis already defined for axis number {designAxis.axisOrder}.",
-                location,
-            )
-        self.stat_["DesignAxes"].append(designAxis)
-
-    def addAxisValueRecord(self, axisValueRecord, location):
-        if "AxisValueRecords" not in self.stat_:
-            self.stat_["AxisValueRecords"] = []
-        # Check for duplicate AxisValueRecords
-        for record_ in self.stat_["AxisValueRecords"]:
-            if (
-                {n.asFea() for n in record_.names}
-                == {n.asFea() for n in axisValueRecord.names}
-                and {n.asFea() for n in record_.locations}
-                == {n.asFea() for n in axisValueRecord.locations}
-                and record_.flags == axisValueRecord.flags
-            ):
-                raise FeatureLibError(
-                    "An AxisValueRecord with these values is already defined.",
-                    location,
-                )
-        self.stat_["AxisValueRecords"].append(axisValueRecord)
-
-    def build_STAT(self):
-        if not self.stat_:
-            return
-
-        axes = self.stat_.get("DesignAxes")
-        if not axes:
-            raise FeatureLibError("DesignAxes not defined", None)
-        axisValueRecords = self.stat_.get("AxisValueRecords")
-        axisValues = {}
-        format4_locations = []
-        for tag in axes:
-            axisValues[tag.tag] = []
-        if axisValueRecords is not None:
-            for avr in axisValueRecords:
-                valuesDict = {}
-                if avr.flags > 0:
-                    valuesDict["flags"] = avr.flags
-                if len(avr.locations) == 1:
-                    location = avr.locations[0]
-                    values = location.values
-                    if len(values) == 1:  # format1
-                        valuesDict.update({"value": values[0], "name": avr.names})
-                    if len(values) == 2:  # format3
-                        valuesDict.update(
-                            {
-                                "value": values[0],
-                                "linkedValue": values[1],
-                                "name": avr.names,
-                            }
-                        )
-                    if len(values) == 3:  # format2
-                        nominal, minVal, maxVal = values
-                        valuesDict.update(
-                            {
-                                "nominalValue": nominal,
-                                "rangeMinValue": minVal,
-                                "rangeMaxValue": maxVal,
-                                "name": avr.names,
-                            }
-                        )
-                    axisValues[location.tag].append(valuesDict)
-                else:
-                    valuesDict.update(
-                        {
-                            "location": {i.tag: i.values[0] for i in avr.locations},
-                            "name": avr.names,
-                        }
-                    )
-                    format4_locations.append(valuesDict)
-
-        designAxes = [
-            {
-                "ordering": a.axisOrder,
-                "tag": a.tag,
-                "name": a.names,
-                "values": axisValues[a.tag],
-            }
-            for a in axes
-        ]
-
-        nameTable = self.font.get("name")
-        if not nameTable:  # this only happens for unit tests
-            nameTable = self.font["name"] = newTable("name")
-            nameTable.names = []
-
-        if "ElidedFallbackNameID" in self.stat_:
-            nameID = self.stat_["ElidedFallbackNameID"]
-            name = nameTable.getDebugName(nameID)
-            if not name:
-                raise FeatureLibError(
-                    f"ElidedFallbackNameID {nameID} points "
-                    "to a nameID that does not exist in the "
-                    '"name" table',
-                    None,
-                )
-        elif "ElidedFallbackName" in self.stat_:
-            nameID = self.stat_["ElidedFallbackName"]
-
-        otl.buildStatTable(
-            self.font,
-            designAxes,
-            locations=format4_locations,
-            elidedFallbackName=nameID,
+    def equals(self, other):
+        return (
+            isinstance(other, self.__class__)
+            and self.table == other.table
+            and self.lookupflag == other.lookupflag
+            and self.markFilterSet == other.markFilterSet
+            and self.extension == other.extension
         )
 
-    def build_codepages_(self, pages):
-        pages2bits = {
-            1252: 0,
-            1250: 1,
-            1251: 2,
-            1253: 3,
-            1254: 4,
-            1255: 5,
-            1256: 6,
-            1257: 7,
-            1258: 8,
-            874: 16,
-            932: 17,
-            936: 18,
-            949: 19,
-            950: 20,
-            1361: 21,
-            869: 48,
-            866: 49,
-            865: 50,
-            864: 51,
-            863: 52,
-            862: 53,
-            861: 54,
-            860: 55,
-            857: 56,
-            855: 57,
-            852: 58,
-            775: 59,
-            737: 60,
-            708: 61,
-            850: 62,
-            437: 63,
-        }
-        bits = [pages2bits[p] for p in pages if p in pages2bits]
-        pages = []
-        for i in range(2):
-            pages.append("")
-            for j in range(i * 32, (i + 1) * 32):
-                if j in bits:
-                    pages[i] += "1"
-                else:
-                    pages[i] += "0"
-        return [binary2num(p[::-1]) for p in pages]
+    def promote_lookup_type(self, is_named_lookup):
+        return [self]
 
-    def buildBASE(self):
-        if not self.base_horiz_axis_ and not self.base_vert_axis_:
-            return None
-        base = otTables.BASE()
-        base.Version = 0x00010000
-        base.HorizAxis = self.buildBASEAxis(self.base_horiz_axis_)
-        base.VertAxis = self.buildBASEAxis(self.base_vert_axis_)
+    def inferGlyphClasses(self):
+        """Infers glyph glasses for the GDEF table, such as {"cedilla":3}."""
+        return {}
 
-        result = newTable("BASE")
-        result.table = base
-        return result
+    def getAlternateGlyphs(self):
+        """Helper for building 'aalt' features."""
+        return {}
 
-    def buildBASECoord(self, c):
-        coord = otTables.BaseCoord()
-        coord.Format = 1
-        coord.Coordinate = c
-        return coord
-
-    def buildBASEAxis(self, axis):
-        if not axis:
-            return
-        bases, scripts, minmax = axis
-        axis = otTables.Axis()
-        axis.BaseTagList = otTables.BaseTagList()
-        axis.BaseTagList.BaselineTag = bases
-        axis.BaseTagList.BaseTagCount = len(bases)
-        axis.BaseScriptList = otTables.BaseScriptList()
-        axis.BaseScriptList.BaseScriptRecord = []
-        axis.BaseScriptList.BaseScriptCount = len(scripts)
-        for script in sorted(scripts):
-            minmax_for_script = [
-                record[1:] for record in minmax if record[0] == script[0]
-            ]
-            record = otTables.BaseScriptRecord()
-            record.BaseScriptTag = script[0]
-            record.BaseScript = otTables.BaseScript()
-            record.BaseScript.BaseValues = otTables.BaseValues()
-            record.BaseScript.BaseValues.DefaultIndex = bases.index(script[1])
-            record.BaseScript.BaseValues.BaseCoord = []
-            record.BaseScript.BaseValues.BaseCoordCount = len(script[2])
-            record.BaseScript.BaseLangSysRecord = []
-
-            for c in script[2]:
-                record.BaseScript.BaseValues.BaseCoord.append(self.buildBASECoord(c))
-            for language, min_coord, max_coord in minmax_for_script:
-                minmax_record = otTables.MinMax()
-                minmax_record.MinCoord = self.buildBASECoord(min_coord)
-                minmax_record.MaxCoord = self.buildBASECoord(max_coord)
-                minmax_record.FeatMinMaxCount = 0
-                if language == "dflt":
-                    record.BaseScript.DefaultMinMax = minmax_record
-                else:
-                    lang_record = otTables.BaseLangSysRecord()
-                    lang_record.BaseLangSysTag = language
-                    lang_record.MinMax = minmax_record
-                    record.BaseScript.BaseLangSysRecord.append(lang_record)
-            record.BaseScript.BaseLangSysCount = len(
-                record.BaseScript.BaseLangSysRecord
-            )
-            axis.BaseScriptList.BaseScriptRecord.append(record)
-        return axis
-
-    def buildGDEF(self):
-        gdef = otTables.GDEF()
-        gdef.GlyphClassDef = self.buildGDEFGlyphClassDef_()
-        gdef.AttachList = otl.buildAttachList(self.attachPoints_, self.glyphMap)
-        gdef.LigCaretList = otl.buildLigCaretList(
-            self.ligCaretCoords_, self.ligCaretPoints_, self.glyphMap
+    def buildLookup_(self, subtables):
+        return buildLookup(
+            subtables,
+            self.lookupflag,
+            self.markFilterSet,
+            self.table,
+            self.extension,
         )
-        gdef.MarkAttachClassDef = self.buildGDEFMarkAttachClassDef_()
-        gdef.MarkGlyphSetsDef = self.buildGDEFMarkGlyphSetsDef_()
-        gdef.Version = 0x00010002 if gdef.MarkGlyphSetsDef else 0x00010000
-        if self.varstorebuilder:
-            store = self.varstorebuilder.finish()
-            if store:
-                gdef.Version = 0x00010003
-                gdef.VarStore = store
-                varidx_map = store.optimize()
 
-                gdef.remap_device_varidxes(varidx_map)
-                if "GPOS" in self.font:
-                    self.font["GPOS"].table.remap_device_varidxes(varidx_map)
-            self.model_cache.clear()
-        if any(
-            (
-                gdef.GlyphClassDef,
-                gdef.AttachList,
-                gdef.LigCaretList,
-                gdef.MarkAttachClassDef,
-                gdef.MarkGlyphSetsDef,
+    def buildMarkClasses_(self, marks):
+        """{"cedilla": ("BOTTOM", ast.Anchor), ...} --> {"BOTTOM":0, "TOP":1}
+
+        Helper for MarkBasePostBuilder, MarkLigPosBuilder, and
+        MarkMarkPosBuilder. Seems to return the same numeric IDs
+        for mark classes as the AFDKO makeotf tool.
+        """
+        ids = {}
+        for mark in sorted(marks.keys(), key=self.font.getGlyphID):
+            markClassName, _markAnchor = marks[mark]
+            if markClassName not in ids:
+                ids[markClassName] = len(ids)
+        return ids
+
+    def setBacktrackCoverage_(self, prefix, subtable):
+        subtable.BacktrackGlyphCount = len(prefix)
+        subtable.BacktrackCoverage = []
+        for p in reversed(prefix):
+            coverage = buildCoverage(p, self.glyphMap)
+            subtable.BacktrackCoverage.append(coverage)
+
+    def setLookAheadCoverage_(self, suffix, subtable):
+        subtable.LookAheadGlyphCount = len(suffix)
+        subtable.LookAheadCoverage = []
+        for s in suffix:
+            coverage = buildCoverage(s, self.glyphMap)
+            subtable.LookAheadCoverage.append(coverage)
+
+    def setInputCoverage_(self, glyphs, subtable):
+        subtable.InputGlyphCount = len(glyphs)
+        subtable.InputCoverage = []
+        for g in glyphs:
+            coverage = buildCoverage(g, self.glyphMap)
+            subtable.InputCoverage.append(coverage)
+
+    def setCoverage_(self, glyphs, subtable):
+        subtable.GlyphCount = len(glyphs)
+        subtable.Coverage = []
+        for g in glyphs:
+            coverage = buildCoverage(g, self.glyphMap)
+            subtable.Coverage.append(coverage)
+
+    def build_subst_subtables(self, mapping, klass):
+        substitutions = [{}]
+        for key in mapping:
+            if key[0] == self.SUBTABLE_BREAK_:
+                substitutions.append({})
+            else:
+                substitutions[-1][key] = mapping[key]
+        subtables = [klass(s) for s in substitutions]
+        return subtables
+
+    def add_subtable_break(self, location):
+        """Add an explicit subtable break.
+
+        Args:
+            location: A string or tuple representing the location in the
+                original source which produced this break, or ``None`` if
+                no location is provided.
+        """
+        log.warning(
+            OpenTypeLibError(
+                'unsupported "subtable" statement for lookup type', location
             )
-        ) or hasattr(gdef, "VarStore"):
-            result = newTable("GDEF")
-            result.table = gdef
-            return result
-        else:
-            return None
+        )
 
-    def buildGDEFGlyphClassDef_(self):
-        if self.glyphClassDefs_:
-            classes = {g: c for (g, (c, _)) in self.glyphClassDefs_.items()}
-        else:
-            classes = {}
-            for lookup in self.lookups_:
-                classes.update(lookup.inferGlyphClasses())
-            for markClass in self.parseTree.markClasses.values():
-                for markClassDef in markClass.definitions:
-                    for glyph in markClassDef.glyphSet():
-                        classes[glyph] = 3
-        if classes:
-            result = otTables.GlyphClassDef()
-            result.classDefs = classes
-            return result
-        else:
-            return None
+    def can_add_mapping(self, _mapping) -> bool:
+        # used by AnySubstBuilder,  below
+        return True
 
-    def buildGDEFMarkAttachClassDef_(self):
-        classDefs = {g: c for g, (c, _) in self.markAttach_.items()}
-        if not classDefs:
-            return None
-        result = otTables.MarkAttachClassDef()
-        result.classDefs = classDefs
-        return result
 
-    def buildGDEFMarkGlyphSetsDef_(self):
-        sets = []
-        for glyphs, id_ in sorted(
-            self.markFilterSets_.items(), key=lambda item: item[1]
-        ):
-            sets.append(glyphs)
-        return otl.buildMarkGlyphSetsDef(sets, self.glyphMap)
+class AlternateSubstBuilder(LookupBuilder):
+    """Builds an Alternate Substitution (GSUB3) lookup.
 
-    def buildDebg(self):
-        if "Debg" not in self.font:
-            self.font["Debg"] = newTable("Debg")
-            self.font["Debg"].data = {}
-        self.font["Debg"].data[LOOKUP_DEBUG_INFO_KEY] = self.lookup_locations
+    Users are expected to manually add alternate glyph substitutions to
+    the ``alternates`` attribute after the object has been initialized,
+    e.g.::
 
-    def buildLookups_(self, tag):
-        assert tag in ("GPOS", "GSUB"), tag
-        for lookup in self.lookups_:
-            lookup.lookup_index = None
-        lookups = []
-        for lookup in self.lookups_:
-            if lookup.table != tag:
-                continue
-            name = self.get_lookup_name_(lookup)
-            resolved = lookup.promote_lookup_type(is_named_lookup=name is not None)
-            if resolved is None:
-                raise FeatureLibError(
-                    "Within a named lookup block, all rules must be of "
-                    "the same lookup type and flag",
-                    lookup.location,
-                )
-            for l in resolved:
-                lookup.lookup_index = len(lookups)
-                self.lookup_locations[tag][str(lookup.lookup_index)] = LookupDebugInfo(
-                    location=str(lookup.location),
-                    name=name,
-                    feature=None,
-                )
-                lookups.append(l)
-        otLookups = []
-        for l in lookups:
-            try:
-                otLookups.append(l.build())
-            except OpenTypeLibError as e:
-                raise FeatureLibError(str(e), e.location) from e
-            except Exception as e:
-                location = self.lookup_locations[tag][str(l.lookup_index)].location
-                raise FeatureLibError(str(e), location) from e
-        return otLookups
+        builder.alternates["A"] = ["A.alt1", "A.alt2"]
 
-    def makeTable(self, tag):
-        table = getattr(otTables, tag, None)()
-        table.Version = 0x00010000
-        table.ScriptList = otTables.ScriptList()
-        table.ScriptList.ScriptRecord = []
-        table.FeatureList = otTables.FeatureList()
-        table.FeatureList.FeatureRecord = []
-        table.LookupList = otTables.LookupList()
-        table.LookupList.Lookup = self.buildLookups_(tag)
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        alternates: An ordered dictionary of alternates, mapping glyph names
+            to a list of names of alternates.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
 
-        # Build a table for mapping (tag, lookup_indices) to feature_index.
-        # For example, ('liga', (2,3,7)) --> 23.
-        feature_indices = {}
-        required_feature_indices = {}  # ('latn', 'DEU') --> 23
-        scripts = {}  # 'latn' --> {'DEU': [23, 24]} for feature #23,24
-        # Sort the feature table by feature tag:
-        # https://github.com/fonttools/fonttools/issues/568
-        sortFeatureTag = lambda f: (f[0][2], f[0][1], f[0][0], f[1])
-        for key, lookups in sorted(self.features_.items(), key=sortFeatureTag):
-            script, lang, feature_tag = key
-            # l.lookup_index will be None when a lookup is not needed
-            # for the table under construction. For example, substitution
-            # rules will have no lookup_index while building GPOS tables.
-            # We also deduplicate lookup indices, as they only get applied once
-            # within a given feature:
-            # https://github.com/fonttools/fonttools/issues/2946
-            lookup_indices = tuple(
-                dict.fromkeys(
-                    l.lookup_index for l in lookups if l.lookup_index is not None
-                )
-            )
-            # order doesn't matter, but lookup_indices preserves it.
-            # We want to combine identical sets of lookups (order doesn't matter)
-            # but also respect the order provided by the user (although there's
-            # a reasonable argument to just sort and dedupe, which fontc does)
-            lookup_key = frozenset(lookup_indices)
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GSUB", 3)
+        self.alternates = OrderedDict()
 
-            size_feature = tag == "GPOS" and feature_tag == "size"
-            force_feature = self.any_feature_variations(feature_tag, tag)
-            if len(lookup_indices) == 0 and not size_feature and not force_feature:
-                continue
+    def equals(self, other):
+        return LookupBuilder.equals(self, other) and self.alternates == other.alternates
 
-            for ix in lookup_indices:
-                try:
-                    self.lookup_locations[tag][str(ix)] = self.lookup_locations[tag][
-                        str(ix)
-                    ]._replace(feature=key)
-                except KeyError:
-                    warnings.warn(
-                        "feaLib.Builder subclass needs upgrading to "
-                        "stash debug information. See fonttools#2065."
-                    )
+    def build(self):
+        """Build the lookup.
 
-            feature_key = (feature_tag, lookup_key)
-            feature_index = feature_indices.get(feature_key)
-            if feature_index is None:
-                feature_index = len(table.FeatureList.FeatureRecord)
-                frec = otTables.FeatureRecord()
-                frec.FeatureTag = feature_tag
-                frec.Feature = otTables.Feature()
-                frec.Feature.FeatureParams = self.buildFeatureParams(feature_tag)
-                frec.Feature.LookupListIndex = list(lookup_indices)
-                frec.Feature.LookupCount = len(lookup_indices)
-                table.FeatureList.FeatureRecord.append(frec)
-                feature_indices[feature_key] = feature_index
-            scripts.setdefault(script, {}).setdefault(lang, []).append(feature_index)
-            if self.required_features_.get((script, lang)) == feature_tag:
-                required_feature_indices[(script, lang)] = feature_index
+        Returns:
+            An ``otTables.Lookup`` object representing the alternate
+            substitution lookup.
+        """
+        subtables = self.build_subst_subtables(
+            self.alternates, buildAlternateSubstSubtable
+        )
+        return self.buildLookup_(subtables)
 
-        # Build ScriptList.
-        for script, lang_features in sorted(scripts.items()):
-            srec = otTables.ScriptRecord()
-            srec.ScriptTag = script
-            srec.Script = otTables.Script()
-            srec.Script.DefaultLangSys = None
-            srec.Script.LangSysRecord = []
-            for lang, feature_indices in sorted(lang_features.items()):
-                langrec = otTables.LangSysRecord()
-                langrec.LangSys = otTables.LangSys()
-                langrec.LangSys.LookupOrder = None
+    def getAlternateGlyphs(self):
+        return self.alternates
 
-                req_feature_index = required_feature_indices.get((script, lang))
-                if req_feature_index is None:
-                    langrec.LangSys.ReqFeatureIndex = 0xFFFF
-                else:
-                    langrec.LangSys.ReqFeatureIndex = req_feature_index
+    def add_subtable_break(self, location):
+        self.alternates[(self.SUBTABLE_BREAK_, location)] = self.SUBTABLE_BREAK_
 
-                langrec.LangSys.FeatureIndex = [
-                    i for i in feature_indices if i != req_feature_index
-                ]
-                langrec.LangSys.FeatureCount = len(langrec.LangSys.FeatureIndex)
 
-                if lang == "dflt":
-                    srec.Script.DefaultLangSys = langrec.LangSys
-                else:
-                    langrec.LangSysTag = lang
-                    srec.Script.LangSysRecord.append(langrec)
-            srec.Script.LangSysCount = len(srec.Script.LangSysRecord)
-            table.ScriptList.ScriptRecord.append(srec)
+class ChainContextualRule(
+    namedtuple("ChainContextualRule", ["prefix", "glyphs", "suffix", "lookups"])
+):
+    @property
+    def is_subtable_break(self):
+        return self.prefix == LookupBuilder.SUBTABLE_BREAK_
 
-        table.ScriptList.ScriptCount = len(table.ScriptList.ScriptRecord)
-        table.FeatureList.FeatureCount = len(table.FeatureList.FeatureRecord)
-        table.LookupList.LookupCount = len(table.LookupList.Lookup)
-        return table
 
-    def makeFeatureVariations(self, table, table_tag):
-        feature_vars = {}
-        has_any_variations = False
-        # Sort out which lookups to build, gather their indices
-        for (_, _, feature_tag), variations in self.feature_variations_.items():
-            feature_vars[feature_tag] = []
-            for conditionset, builders in variations.items():
-                raw_conditionset = self.conditionsets_[conditionset]
-                indices = []
-                for b in builders:
-                    if b.table != table_tag:
-                        continue
-                    assert b.lookup_index is not None
-                    indices.append(b.lookup_index)
-                    has_any_variations = True
-                feature_vars[feature_tag].append((raw_conditionset, indices))
+class ChainContextualRuleset:
+    def __init__(self):
+        self.rules = []
 
-        if has_any_variations:
-            for feature_tag, conditions_and_lookups in feature_vars.items():
-                addFeatureVariationsRaw(
-                    self.font, table, conditions_and_lookups, feature_tag
-                )
+    def addRule(self, rule):
+        self.rules.append(rule)
 
-    def any_feature_variations(self, feature_tag, table_tag):
-        for (_, _, feature), variations in self.feature_variations_.items():
-            if feature != feature_tag:
-                continue
-            for conditionset, builders in variations.items():
-                if any(b.table == table_tag for b in builders):
+    @property
+    def hasPrefixOrSuffix(self):
+        # Do we have any prefixes/suffixes? If this is False for all
+        # rulesets, we can express the whole lookup as GPOS5/GSUB7.
+        for rule in self.rules:
+            if len(rule.prefix) > 0 or len(rule.suffix) > 0:
+                return True
+        return False
+
+    @property
+    def hasAnyGlyphClasses(self):
+        # Do we use glyph classes anywhere in the rules? If this is False
+        # we can express this subtable as a Format 1.
+        for rule in self.rules:
+            for coverage in (rule.prefix, rule.glyphs, rule.suffix):
+                if any(len(x) > 1 for x in coverage):
                     return True
         return False
 
-    def get_lookup_name_(self, lookup):
-        rev = {v: k for k, v in self.named_lookups_.items()}
-        if lookup in rev:
-            return rev[lookup]
-        return None
+    def format2ClassDefs(self):
+        PREFIX, GLYPHS, SUFFIX = 0, 1, 2
+        classDefBuilders = []
+        for ix in [PREFIX, GLYPHS, SUFFIX]:
+            context = []
+            for r in self.rules:
+                context.append(r[ix])
+            classes = self._classBuilderForContext(context)
+            if not classes:
+                return None
+            classDefBuilders.append(classes)
+        return classDefBuilders
 
-    def add_language_system(self, location, script, language):
-        # OpenType Feature File Specification, section 4.b.i
-        if script == "DFLT" and language == "dflt" and self.default_language_systems_:
-            raise FeatureLibError(
-                'If "languagesystem DFLT dflt" is present, it must be '
-                "the first of the languagesystem statements",
-                location,
-            )
-        if script == "DFLT":
-            if self.seen_non_DFLT_script_:
-                raise FeatureLibError(
-                    'languagesystems using the "DFLT" script tag must '
-                    "precede all other languagesystems",
-                    location,
-                )
-        else:
-            self.seen_non_DFLT_script_ = True
-        if (script, language) in self.default_language_systems_:
-            raise FeatureLibError(
-                '"languagesystem %s %s" has already been specified'
-                % (script.strip(), language.strip()),
-                location,
-            )
-        self.default_language_systems_.add((script, language))
+    def _classBuilderForContext(self, context):
+        classdefbuilder = ClassDefBuilder(useClass0=False)
+        for position in context:
+            for glyphset in position:
+                glyphs = set(glyphset)
+                if not classdefbuilder.canAdd(glyphs):
+                    return None
+                classdefbuilder.add(glyphs)
+        return classdefbuilder
 
-    def get_default_language_systems_(self):
-        # OpenType Feature File specification, 4.b.i. languagesystem:
-        # If no "languagesystem" statement is present, then the
-        # implementation must behave exactly as though the following
-        # statement were present at the beginning of the feature file:
-        # languagesystem DFLT dflt;
-        if self.default_language_systems_:
-            return frozenset(self.default_language_systems_)
-        else:
-            return frozenset({("DFLT", "dflt")})
 
-    def start_feature(self, location, name, use_extension=False):
-        if use_extension and name != "aalt":
-            raise FeatureLibError(
-                "'useExtension' keyword for feature blocks is allowed only for 'aalt' feature",
-                location,
-            )
-        self.language_systems = self.get_default_language_systems_()
-        self.script_ = "DFLT"
-        self.cur_lookup_ = None
-        self.cur_feature_name_ = name
-        self.lookupflag_ = 0
-        self.lookupflag_markFilterSet_ = None
-        self.use_extension_ = use_extension
-        if name == "aalt":
-            self.aalt_location_ = location
-            self.aalt_use_extension_ = use_extension
+class ChainContextualBuilder(LookupBuilder):
+    def equals(self, other):
+        return LookupBuilder.equals(self, other) and self.rules == other.rules
 
-    def end_feature(self):
-        assert self.cur_feature_name_ is not None
-        self.cur_feature_name_ = None
-        self.language_systems = None
-        self.cur_lookup_ = None
-        self.lookupflag_ = 0
-        self.lookupflag_markFilterSet_ = None
-        self.use_extension_ = False
-
-    def start_lookup_block(self, location, name, use_extension=False):
-        if name in self.named_lookups_:
-            raise FeatureLibError(
-                'Lookup "%s" has already been defined' % name, location
-            )
-        if self.cur_feature_name_ == "aalt":
-            raise FeatureLibError(
-                "Lookup blocks cannot be placed inside 'aalt' features; "
-                "move it out, and then refer to it with a lookup statement",
-                location,
-            )
-        self.cur_lookup_name_ = name
-        self.named_lookups_[name] = None
-        self.cur_lookup_ = None
-        self.use_extension_ = use_extension
-        if self.cur_feature_name_ is None:
-            self.lookupflag_ = 0
-            self.lookupflag_markFilterSet_ = None
-
-    def end_lookup_block(self):
-        assert self.cur_lookup_name_ is not None
-        self.cur_lookup_name_ = None
-        self.cur_lookup_ = None
-        self.use_extension_ = False
-        if self.cur_feature_name_ is None:
-            self.lookupflag_ = 0
-            self.lookupflag_markFilterSet_ = None
-
-    def add_lookup_call(self, lookup_name):
-        assert lookup_name in self.named_lookups_, lookup_name
-        self.cur_lookup_ = None
-        lookup = self.named_lookups_[lookup_name]
-        if lookup is not None:  # skip empty named lookup
-            self.add_lookup_to_feature_(lookup, self.cur_feature_name_)
-
-    def set_font_revision(self, location, revision):
-        self.fontRevision_ = revision
-
-    def set_language(self, location, language, include_default, required):
-        assert len(language) == 4
-        if self.cur_feature_name_ in ("aalt", "size"):
-            raise FeatureLibError(
-                "Language statements are not allowed "
-                'within "feature %s"' % self.cur_feature_name_,
-                location,
-            )
-        if self.cur_feature_name_ is None:
-            raise FeatureLibError(
-                "Language statements are not allowed "
-                "within standalone lookup blocks",
-                location,
-            )
-        self.cur_lookup_ = None
-
-        key = (self.script_, language, self.cur_feature_name_)
-        lookups = self.features_.get((key[0], "dflt", key[2]))
-        if (language == "dflt" or include_default) and lookups:
-            self.features_[key] = lookups[:]
-        else:
-            # if we aren't including default we need to manually remove the
-            # default lookups, which were added to all declared langsystems
-            # as they were encountered (we don't remove all lookups because
-            # we want to allow duplicate script/lang statements;
-            # see https://github.com/fonttools/fonttools/issues/3748
-            cur_lookups = self.features_.get(key, [])
-            self.features_[key] = [x for x in cur_lookups if x not in lookups]
-        self.language_systems = frozenset([(self.script_, language)])
-
-        if required:
-            key = (self.script_, language)
-            if key in self.required_features_:
-                raise FeatureLibError(
-                    "Language %s (script %s) has already "
-                    "specified feature %s as its required feature"
-                    % (
-                        language.strip(),
-                        self.script_.strip(),
-                        self.required_features_[key].strip(),
-                    ),
-                    location,
-                )
-            self.required_features_[key] = self.cur_feature_name_
-
-    def getMarkAttachClass_(self, location, glyphs):
-        glyphs = frozenset(glyphs)
-        id_ = self.markAttachClassID_.get(glyphs)
-        if id_ is not None:
-            return id_
-        id_ = len(self.markAttachClassID_) + 1
-        self.markAttachClassID_[glyphs] = id_
-        for glyph in glyphs:
-            if glyph in self.markAttach_:
-                _, loc = self.markAttach_[glyph]
-                raise FeatureLibError(
-                    "Glyph %s already has been assigned "
-                    "a MarkAttachmentType at %s" % (glyph, loc),
-                    location,
-                )
-            self.markAttach_[glyph] = (id_, location)
-        return id_
-
-    def getMarkFilterSet_(self, location, glyphs):
-        glyphs = frozenset(glyphs)
-        id_ = self.markFilterSets_.get(glyphs)
-        if id_ is not None:
-            return id_
-        id_ = len(self.markFilterSets_)
-        self.markFilterSets_[glyphs] = id_
-        return id_
-
-    def set_lookup_flag(self, location, value, markAttach, markFilter):
-        value = value & 0xFF
-        if markAttach is not None:
-            markAttachClass = self.getMarkAttachClass_(location, markAttach)
-            value = value | (markAttachClass << 8)
-        if markFilter is not None:
-            markFilterSet = self.getMarkFilterSet_(location, markFilter)
-            value = value | 0x10
-            self.lookupflag_markFilterSet_ = markFilterSet
-        else:
-            self.lookupflag_markFilterSet_ = None
-        self.lookupflag_ = value
-
-    def set_script(self, location, script):
-        if self.cur_feature_name_ in ("aalt", "size"):
-            raise FeatureLibError(
-                "Script statements are not allowed "
-                'within "feature %s"' % self.cur_feature_name_,
-                location,
-            )
-        if self.cur_feature_name_ is None:
-            raise FeatureLibError(
-                "Script statements are not allowed " "within standalone lookup blocks",
-                location,
-            )
-        if self.language_systems == {(script, "dflt")}:
-            # Nothing to do.
-            return
-        self.cur_lookup_ = None
-        self.script_ = script
-        self.lookupflag_ = 0
-        self.lookupflag_markFilterSet_ = None
-        self.set_language(location, "dflt", include_default=True, required=False)
-
-    def find_lookup_builders_(self, lookups):
-        """Helper for building chain contextual substitutions
-
-        Given a list of lookup names, finds the LookupBuilder for each name.
-        If an input name is None, it gets mapped to a None LookupBuilder.
-        """
-        lookup_builders = []
-        for lookuplist in lookups:
-            if lookuplist is not None:
-                lookup_builders.append(
-                    [self.named_lookups_.get(l.name) for l in lookuplist]
-                )
-            else:
-                lookup_builders.append(None)
-        return lookup_builders
-
-    def add_attach_points(self, location, glyphs, contourPoints):
-        for glyph in glyphs:
-            self.attachPoints_.setdefault(glyph, set()).update(contourPoints)
-
-    def add_feature_reference(self, location, featureName):
-        if self.cur_feature_name_ != "aalt":
-            raise FeatureLibError(
-                'Feature references are only allowed inside "feature aalt"', location
-            )
-        self.aalt_features_.append((location, featureName))
-
-    def add_featureName(self, tag):
-        self.featureNames_.add(tag)
-
-    def add_cv_parameter(self, tag):
-        self.cv_parameters_.add(tag)
-
-    def add_to_cv_num_named_params(self, tag):
-        """Adds new items to ``self.cv_num_named_params_``
-        or increments the count of existing items."""
-        if tag in self.cv_num_named_params_:
-            self.cv_num_named_params_[tag] += 1
-        else:
-            self.cv_num_named_params_[tag] = 1
-
-    def add_cv_character(self, character, tag):
-        self.cv_characters_[tag].append(character)
-
-    def set_base_axis(self, bases, scripts, vertical, minmax=[]):
-        if vertical:
-            self.base_vert_axis_ = (bases, scripts, minmax)
-        else:
-            self.base_horiz_axis_ = (bases, scripts, minmax)
-
-    def set_size_parameters(
-        self, location, DesignSize, SubfamilyID, RangeStart, RangeEnd
-    ):
-        if self.cur_feature_name_ != "size":
-            raise FeatureLibError(
-                "Parameters statements are not allowed "
-                'within "feature %s"' % self.cur_feature_name_,
-                location,
-            )
-        self.size_parameters_ = [DesignSize, SubfamilyID, RangeStart, RangeEnd]
-        for script, lang in self.language_systems:
-            key = (script, lang, self.cur_feature_name_)
-            self.features_.setdefault(key, [])
-
-    # GSUB rules
-
-    def add_any_subst_(self, location, mapping):
-        lookup = self.get_lookup_(location, AnySubstBuilder, mapping=mapping)
-        for key, value in mapping.items():
-            if key in lookup.mapping:
-                if value == lookup.mapping[key]:
-                    log.info(
-                        'Removing duplicate substitution from "%s" to "%s" at %s',
-                        ", ".join(key),
-                        ", ".join(value),
-                        location,
-                    )
-                else:
-                    raise FeatureLibError(
-                        'Already defined substitution for "%s"' % ", ".join(key),
-                        location,
-                    )
-            lookup.mapping[key] = value
-
-    # GSUB 1
-    def add_single_subst(self, location, prefix, suffix, mapping, forceChain):
-        if self.cur_feature_name_ == "aalt":
-            for from_glyph, to_glyph in mapping.items():
-                alts = self.aalt_alternates_.setdefault(from_glyph, [])
-                if to_glyph not in alts:
-                    alts.append(to_glyph)
-            return
-        if prefix or suffix or forceChain:
-            self.add_single_subst_chained_(location, prefix, suffix, mapping)
-            return
-
-        self.add_any_subst_(
-            location,
-            {(key,): (value,) for key, value in mapping.items()},
-        )
-
-    # GSUB 2
-    def add_multiple_subst(
-        self, location, prefix, glyph, suffix, replacements, forceChain=False
-    ):
-        if prefix or suffix or forceChain:
-            self.add_multi_subst_chained_(location, prefix, glyph, suffix, replacements)
-            return
-        self.add_any_subst_(
-            location,
-            {(glyph,): tuple(replacements)},
-        )
-
-    # GSUB 3
-    def add_alternate_subst(self, location, prefix, glyph, suffix, replacement):
-        if self.cur_feature_name_ == "aalt":
-            alts = self.aalt_alternates_.setdefault(glyph, [])
-            alts.extend(g for g in replacement if g not in alts)
-            return
-        if prefix or suffix:
-            chain = self.get_lookup_(location, ChainContextSubstBuilder)
-            lookup = self.get_chained_lookup_(location, AlternateSubstBuilder)
-            chain.rules.append(ChainContextualRule(prefix, [{glyph}], suffix, [lookup]))
-        else:
-            lookup = self.get_lookup_(location, AlternateSubstBuilder)
-        if glyph in lookup.alternates:
-            raise FeatureLibError(
-                'Already defined alternates for glyph "%s"' % glyph, location
-            )
-        # We allow empty replacement glyphs here.
-        lookup.alternates[glyph] = replacement
-
-    # GSUB 4
-    def add_ligature_subst(
-        self, location, prefix, glyphs, suffix, replacement, forceChain
-    ):
-        if prefix or suffix or forceChain:
-            self.add_ligature_subst_chained_(
-                location, prefix, glyphs, suffix, replacement
-            )
-            return
-        if not all(glyphs):
-            raise FeatureLibError("Empty glyph class in substitution", location)
-
-        # OpenType feature file syntax, section 5.d, "Ligature substitution":
-        # "Since the OpenType specification does not allow ligature
-        # substitutions to be specified on target sequences that contain
-        # glyph classes, the implementation software will enumerate
-        # all specific glyph sequences if glyph classes are detected"
-        self.add_any_subst_(
-            location,
-            {g: (replacement,) for g in itertools.product(*glyphs)},
-        )
-
-    # GSUB 5/6
-    def add_chain_context_subst(self, location, prefix, glyphs, suffix, lookups):
-        if not all(glyphs) or not all(prefix) or not all(suffix):
-            raise FeatureLibError(
-                "Empty glyph class in contextual substitution", location
-            )
-        lookup = self.get_lookup_(location, ChainContextSubstBuilder)
-        lookup.rules.append(
-            ChainContextualRule(
-                prefix, glyphs, suffix, self.find_lookup_builders_(lookups)
-            )
-        )
-
-    def add_single_subst_chained_(self, location, prefix, suffix, mapping):
-        if not mapping or not all(prefix) or not all(suffix):
-            raise FeatureLibError(
-                "Empty glyph class in contextual substitution", location
-            )
-        # https://github.com/fonttools/fonttools/issues/512
-        # https://github.com/fonttools/fonttools/issues/2150
-        chain = self.get_lookup_(location, ChainContextSubstBuilder)
-        sub = chain.find_chainable_subst(mapping, SingleSubstBuilder)
-        if sub is None:
-            sub = self.get_chained_lookup_(location, SingleSubstBuilder)
-        sub.mapping.update(mapping)
-        chain.rules.append(
-            ChainContextualRule(prefix, [list(mapping.keys())], suffix, [sub])
-        )
-
-    def add_multi_subst_chained_(self, location, prefix, glyph, suffix, replacements):
-        if not all(prefix) or not all(suffix):
-            raise FeatureLibError(
-                "Empty glyph class in contextual substitution", location
-            )
-        # https://github.com/fonttools/fonttools/issues/3551
-        chain = self.get_lookup_(location, ChainContextSubstBuilder)
-        sub = chain.find_chainable_subst({glyph: replacements}, MultipleSubstBuilder)
-        if sub is None:
-            sub = self.get_chained_lookup_(location, MultipleSubstBuilder)
-        sub.mapping[glyph] = replacements
-        chain.rules.append(ChainContextualRule(prefix, [{glyph}], suffix, [sub]))
-
-    def add_ligature_subst_chained_(
-        self, location, prefix, glyphs, suffix, replacement
-    ):
-        # https://github.com/fonttools/fonttools/issues/3701
-        if not all(prefix) or not all(suffix):
-            raise FeatureLibError(
-                "Empty glyph class in contextual substitution", location
-            )
-        chain = self.get_lookup_(location, ChainContextSubstBuilder)
-        sub = chain.find_chainable_ligature_subst(glyphs, replacement)
-        if sub is None:
-            sub = self.get_chained_lookup_(location, LigatureSubstBuilder)
-
-        for g in itertools.product(*glyphs):
-            existing = sub.ligatures.get(g, replacement)
-            if existing != replacement:
-                raise FeatureLibError(
-                    f"Conflicting ligature sub rules: '{g}' maps to '{existing}' and '{replacement}'",
-                    location,
-                )
-
-            sub.ligatures[g] = replacement
-
-        chain.rules.append(ChainContextualRule(prefix, glyphs, suffix, [sub]))
-
-    # GSUB 8
-    def add_reverse_chain_single_subst(self, location, old_prefix, old_suffix, mapping):
-        if not mapping:
-            raise FeatureLibError("Empty glyph class in substitution", location)
-        lookup = self.get_lookup_(location, ReverseChainSingleSubstBuilder)
-        lookup.rules.append((old_prefix, old_suffix, mapping))
-
-    # GPOS rules
-
-    # GPOS 1
-    def add_single_pos(self, location, prefix, suffix, pos, forceChain):
-        if prefix or suffix or forceChain:
-            self.add_single_pos_chained_(location, prefix, suffix, pos)
-        else:
-            lookup = self.get_lookup_(location, SinglePosBuilder)
-            for glyphs, value in pos:
-                if not glyphs:
-                    raise FeatureLibError(
-                        "Empty glyph class in positioning rule", location
-                    )
-                otValueRecord = self.makeOpenTypeValueRecord(
-                    location, value, pairPosContext=False
-                )
-                for glyph in glyphs:
-                    try:
-                        lookup.add_pos(location, glyph, otValueRecord)
-                    except OpenTypeLibError as e:
-                        raise FeatureLibError(str(e), e.location) from e
-
-    # GPOS 2
-    def add_class_pair_pos(self, location, glyphclass1, value1, glyphclass2, value2):
-        if not glyphclass1 or not glyphclass2:
-            raise FeatureLibError("Empty glyph class in positioning rule", location)
-        lookup = self.get_lookup_(location, PairPosBuilder)
-        v1 = self.makeOpenTypeValueRecord(location, value1, pairPosContext=True)
-        v2 = self.makeOpenTypeValueRecord(location, value2, pairPosContext=True)
-        cls1 = tuple(sorted(set(glyphclass1)))
-        cls2 = tuple(sorted(set(glyphclass2)))
-        lookup.addClassPair(location, cls1, v1, cls2, v2)
-
-    def add_specific_pair_pos(self, location, glyph1, value1, glyph2, value2):
-        if not glyph1 or not glyph2:
-            raise FeatureLibError("Empty glyph class in positioning rule", location)
-        lookup = self.get_lookup_(location, PairPosBuilder)
-        v1 = self.makeOpenTypeValueRecord(location, value1, pairPosContext=True)
-        v2 = self.makeOpenTypeValueRecord(location, value2, pairPosContext=True)
-        lookup.addGlyphPair(location, glyph1, v1, glyph2, v2)
-
-    # GPOS 3
-    def add_cursive_pos(self, location, glyphclass, entryAnchor, exitAnchor):
-        if not glyphclass:
-            raise FeatureLibError("Empty glyph class in positioning rule", location)
-        lookup = self.get_lookup_(location, CursivePosBuilder)
-        lookup.add_attachment(
-            location,
-            glyphclass,
-            self.makeOpenTypeAnchor(location, entryAnchor),
-            self.makeOpenTypeAnchor(location, exitAnchor),
-        )
-
-    # GPOS 4
-    def add_mark_base_pos(self, location, bases, marks):
-        builder = self.get_lookup_(location, MarkBasePosBuilder)
-        self.add_marks_(location, builder, marks)
-        if not bases:
-            raise FeatureLibError("Empty glyph class in positioning rule", location)
-        for baseAnchor, markClass in marks:
-            otBaseAnchor = self.makeOpenTypeAnchor(location, baseAnchor)
-            for base in bases:
-                builder.bases.setdefault(base, {})[markClass.name] = otBaseAnchor
-
-    # GPOS 5
-    def add_mark_lig_pos(self, location, ligatures, components):
-        builder = self.get_lookup_(location, MarkLigPosBuilder)
-        componentAnchors = []
-        if not ligatures:
-            raise FeatureLibError("Empty glyph class in positioning rule", location)
-        for marks in components:
-            anchors = {}
-            self.add_marks_(location, builder, marks)
-            for ligAnchor, markClass in marks:
-                anchors[markClass.name] = self.makeOpenTypeAnchor(location, ligAnchor)
-            componentAnchors.append(anchors)
-        for glyph in ligatures:
-            builder.ligatures[glyph] = componentAnchors
-
-    # GPOS 6
-    def add_mark_mark_pos(self, location, baseMarks, marks):
-        builder = self.get_lookup_(location, MarkMarkPosBuilder)
-        self.add_marks_(location, builder, marks)
-        if not baseMarks:
-            raise FeatureLibError("Empty glyph class in positioning rule", location)
-        for baseAnchor, markClass in marks:
-            otBaseAnchor = self.makeOpenTypeAnchor(location, baseAnchor)
-            for baseMark in baseMarks:
-                builder.baseMarks.setdefault(baseMark, {})[
-                    markClass.name
-                ] = otBaseAnchor
-
-    # GPOS 7/8
-    def add_chain_context_pos(self, location, prefix, glyphs, suffix, lookups):
-        if not all(glyphs) or not all(prefix) or not all(suffix):
-            raise FeatureLibError(
-                "Empty glyph class in contextual positioning rule", location
-            )
-        lookup = self.get_lookup_(location, ChainContextPosBuilder)
-        lookup.rules.append(
-            ChainContextualRule(
-                prefix, glyphs, suffix, self.find_lookup_builders_(lookups)
-            )
-        )
-
-    def add_single_pos_chained_(self, location, prefix, suffix, pos):
-        if not pos or not all(prefix) or not all(suffix):
-            raise FeatureLibError(
-                "Empty glyph class in contextual positioning rule", location
-            )
-        # https://github.com/fonttools/fonttools/issues/514
-        chain = self.get_lookup_(location, ChainContextPosBuilder)
-        targets = []
-        for _, _, _, lookups in chain.rules:
-            targets.extend(lookups)
-        subs = []
-        for glyphs, value in pos:
-            if value is None:
-                subs.append(None)
+    def rulesets(self):
+        # Return a list of ChainContextRuleset objects, taking explicit
+        # subtable breaks into account
+        ruleset = [ChainContextualRuleset()]
+        for rule in self.rules:
+            if rule.is_subtable_break:
+                ruleset.append(ChainContextualRuleset())
                 continue
-            otValue = self.makeOpenTypeValueRecord(
-                location, value, pairPosContext=False
-            )
-            sub = chain.find_chainable_single_pos(targets, glyphs, otValue)
-            if sub is None:
-                sub = self.get_chained_lookup_(location, SinglePosBuilder)
-                targets.append(sub)
-            for glyph in glyphs:
-                sub.add_pos(location, glyph, otValue)
-            subs.append(sub)
-        assert len(pos) == len(subs), (pos, subs)
-        chain.rules.append(
-            ChainContextualRule(prefix, [g for g, v in pos], suffix, subs)
+            ruleset[-1].addRule(rule)
+        # Squish any empty subtables
+        return [x for x in ruleset if len(x.rules) > 0]
+
+    def getCompiledSize_(self, subtables):
+        if not subtables:
+            return 0
+        # We need to make a copy here because compiling
+        # modifies the subtable (finalizing formats etc.)
+        table = self.buildLookup_(copy.deepcopy(subtables))
+        w = OTTableWriter()
+        table.compile(w, self.font)
+        size = len(w.getAllData())
+        return size
+
+    def build(self):
+        """Build the lookup.
+
+        Returns:
+            An ``otTables.Lookup`` object representing the chained
+            contextual positioning lookup.
+        """
+        subtables = []
+
+        rulesets = self.rulesets()
+        chaining = any(ruleset.hasPrefixOrSuffix for ruleset in rulesets)
+
+        # https://github.com/fonttools/fonttools/issues/2539
+        #
+        # Unfortunately, as of 2022-03-07, Apple's CoreText renderer does not
+        # correctly process GPOS7 lookups, so for now we force contextual
+        # positioning lookups to be chaining (GPOS8).
+        #
+        # This seems to be fixed as of macOS 13.2, but we keep disabling this
+        # for now until we are no longer concerned about old macOS versions.
+        # But we allow people to opt-out of this with the config key below.
+        write_gpos7 = self.font.cfg.get("fontTools.otlLib.builder:WRITE_GPOS7")
+        # horrible separation of concerns breach
+        if not write_gpos7 and self.subtable_type == "Pos":
+            chaining = True
+
+        for ruleset in rulesets:
+            # Determine format strategy. We try to build formats 1, 2 and 3
+            # subtables and then work out which is best. candidates list holds
+            # the subtables in each format for this ruleset (including a dummy
+            # "format 0" to make the addressing match the format numbers).
+
+            # We can always build a format 3 lookup by accumulating each of
+            # the rules into a list, so start with that.
+            candidates = [None, None, None, []]
+            for rule in ruleset.rules:
+                candidates[3].append(self.buildFormat3Subtable(rule, chaining))
+
+            # Can we express the whole ruleset as a format 2 subtable?
+            classdefs = ruleset.format2ClassDefs()
+            if classdefs:
+                candidates[2] = [
+                    self.buildFormat2Subtable(ruleset, classdefs, chaining)
+                ]
+
+            if not ruleset.hasAnyGlyphClasses:
+                candidates[1] = [self.buildFormat1Subtable(ruleset, chaining)]
+
+            candidates_by_size = []
+            for i in [1, 2, 3]:
+                if candidates[i]:
+                    try:
+                        size = self.getCompiledSize_(candidates[i])
+                    except OTLOffsetOverflowError as e:
+                        log.warning(
+                            "Contextual format %i at %s overflowed (%s)"
+                            % (i, str(self.location), e)
+                        )
+                    else:
+                        candidates_by_size.append((size, candidates[i]))
+
+            if not candidates_by_size:
+                raise OpenTypeLibError("All candidates overflowed", self.location)
+
+            _min_size, winner = min(candidates_by_size, key=lambda x: x[0])
+            subtables.extend(winner)
+
+        # If we are not chaining, lookup type will be automatically fixed by
+        # buildLookup_
+        return self.buildLookup_(subtables)
+
+    def buildFormat1Subtable(self, ruleset, chaining=True):
+        st = self.newSubtable_(chaining=chaining)
+        st.Format = 1
+        st.populateDefaults()
+        coverage = set()
+        rulesetsByFirstGlyph = {}
+        ruleAttr = self.ruleAttr_(format=1, chaining=chaining)
+
+        for rule in ruleset.rules:
+            ruleAsSubtable = self.newRule_(format=1, chaining=chaining)
+
+            if chaining:
+                ruleAsSubtable.BacktrackGlyphCount = len(rule.prefix)
+                ruleAsSubtable.LookAheadGlyphCount = len(rule.suffix)
+                ruleAsSubtable.Backtrack = [list(x)[0] for x in reversed(rule.prefix)]
+                ruleAsSubtable.LookAhead = [list(x)[0] for x in rule.suffix]
+
+                ruleAsSubtable.InputGlyphCount = len(rule.glyphs)
+            else:
+                ruleAsSubtable.GlyphCount = len(rule.glyphs)
+
+            ruleAsSubtable.Input = [list(x)[0] for x in rule.glyphs[1:]]
+
+            self.buildLookupList(rule, ruleAsSubtable)
+
+            firstGlyph = list(rule.glyphs[0])[0]
+            if firstGlyph not in rulesetsByFirstGlyph:
+                coverage.add(firstGlyph)
+                rulesetsByFirstGlyph[firstGlyph] = []
+            rulesetsByFirstGlyph[firstGlyph].append(ruleAsSubtable)
+
+        st.Coverage = buildCoverage(coverage, self.glyphMap)
+        ruleSets = []
+        for g in st.Coverage.glyphs:
+            ruleSet = self.newRuleSet_(format=1, chaining=chaining)
+            setattr(ruleSet, ruleAttr, rulesetsByFirstGlyph[g])
+            setattr(ruleSet, f"{ruleAttr}Count", len(rulesetsByFirstGlyph[g]))
+            ruleSets.append(ruleSet)
+
+        setattr(st, self.ruleSetAttr_(format=1, chaining=chaining), ruleSets)
+        setattr(
+            st, self.ruleSetAttr_(format=1, chaining=chaining) + "Count", len(ruleSets)
         )
 
-    def add_marks_(self, location, lookupBuilder, marks):
-        """Helper for add_mark_{base,liga,mark}_pos."""
-        for _, markClass in marks:
-            for markClassDef in markClass.definitions:
-                for mark in markClassDef.glyphs.glyphSet():
-                    if mark not in lookupBuilder.marks:
-                        otMarkAnchor = self.makeOpenTypeAnchor(
-                            location, copy.deepcopy(markClassDef.anchor)
+        return st
+
+    def buildFormat2Subtable(self, ruleset, classdefs, chaining=True):
+        st = self.newSubtable_(chaining=chaining)
+        st.Format = 2
+        st.populateDefaults()
+
+        if chaining:
+            (
+                st.BacktrackClassDef,
+                st.InputClassDef,
+                st.LookAheadClassDef,
+            ) = [c.build() for c in classdefs]
+        else:
+            st.ClassDef = classdefs[1].build()
+
+        inClasses = classdefs[1].classes()
+
+        classSets = []
+        for _ in inClasses:
+            classSet = self.newRuleSet_(format=2, chaining=chaining)
+            classSets.append(classSet)
+
+        coverage = set()
+        classRuleAttr = self.ruleAttr_(format=2, chaining=chaining)
+
+        for rule in ruleset.rules:
+            ruleAsSubtable = self.newRule_(format=2, chaining=chaining)
+            if chaining:
+                ruleAsSubtable.BacktrackGlyphCount = len(rule.prefix)
+                ruleAsSubtable.LookAheadGlyphCount = len(rule.suffix)
+                # The glyphs in the rule may be list, tuple, odict_keys...
+                # Order is not important anyway because they are guaranteed
+                # to be members of the same class.
+                ruleAsSubtable.Backtrack = [
+                    st.BacktrackClassDef.classDefs[list(x)[0]]
+                    for x in reversed(rule.prefix)
+                ]
+                ruleAsSubtable.LookAhead = [
+                    st.LookAheadClassDef.classDefs[list(x)[0]] for x in rule.suffix
+                ]
+
+                ruleAsSubtable.InputGlyphCount = len(rule.glyphs)
+                ruleAsSubtable.Input = [
+                    st.InputClassDef.classDefs[list(x)[0]] for x in rule.glyphs[1:]
+                ]
+                setForThisRule = classSets[
+                    st.InputClassDef.classDefs[list(rule.glyphs[0])[0]]
+                ]
+            else:
+                ruleAsSubtable.GlyphCount = len(rule.glyphs)
+                ruleAsSubtable.Class = [  # The spec calls this InputSequence
+                    st.ClassDef.classDefs[list(x)[0]] for x in rule.glyphs[1:]
+                ]
+                setForThisRule = classSets[
+                    st.ClassDef.classDefs[list(rule.glyphs[0])[0]]
+                ]
+
+            self.buildLookupList(rule, ruleAsSubtable)
+            coverage |= set(rule.glyphs[0])
+
+            getattr(setForThisRule, classRuleAttr).append(ruleAsSubtable)
+            setattr(
+                setForThisRule,
+                f"{classRuleAttr}Count",
+                getattr(setForThisRule, f"{classRuleAttr}Count") + 1,
+            )
+        for i, classSet in enumerate(classSets):
+            if not getattr(classSet, classRuleAttr):
+                # class sets can be null so replace nop sets with None
+                classSets[i] = None
+        setattr(st, self.ruleSetAttr_(format=2, chaining=chaining), classSets)
+        setattr(
+            st, self.ruleSetAttr_(format=2, chaining=chaining) + "Count", len(classSets)
+        )
+        st.Coverage = buildCoverage(coverage, self.glyphMap)
+        return st
+
+    def buildFormat3Subtable(self, rule, chaining=True):
+        st = self.newSubtable_(chaining=chaining)
+        st.Format = 3
+        if chaining:
+            self.setBacktrackCoverage_(rule.prefix, st)
+            self.setLookAheadCoverage_(rule.suffix, st)
+            self.setInputCoverage_(rule.glyphs, st)
+        else:
+            self.setCoverage_(rule.glyphs, st)
+        self.buildLookupList(rule, st)
+        return st
+
+    def buildLookupList(self, rule, st):
+        for sequenceIndex, lookupList in enumerate(rule.lookups):
+            if lookupList is not None:
+                if not isinstance(lookupList, list):
+                    # Can happen with synthesised lookups
+                    lookupList = [lookupList]
+                for l in lookupList:
+                    if l.lookup_index is None:
+                        if isinstance(self, ChainContextPosBuilder):
+                            other = "substitution"
+                        else:
+                            other = "positioning"
+                        raise OpenTypeLibError(
+                            "Missing index of the specified "
+                            f"lookup, might be a {other} lookup",
+                            self.location,
                         )
-                        lookupBuilder.marks[mark] = (markClass.name, otMarkAnchor)
-                    else:
-                        existingMarkClass = lookupBuilder.marks[mark][0]
-                        if markClass.name != existingMarkClass:
-                            raise FeatureLibError(
-                                "Glyph %s cannot be in both @%s and @%s"
-                                % (mark, existingMarkClass, markClass.name),
-                                location,
-                            )
+                    rec = self.newLookupRecord_(st)
+                    rec.SequenceIndex = sequenceIndex
+                    rec.LookupListIndex = l.lookup_index
 
     def add_subtable_break(self, location):
-        self.cur_lookup_.add_subtable_break(location)
-
-    def setGlyphClass_(self, location, glyph, glyphClass):
-        oldClass, oldLocation = self.glyphClassDefs_.get(glyph, (None, None))
-        if oldClass and oldClass != glyphClass:
-            raise FeatureLibError(
-                "Glyph %s was assigned to a different class at %s"
-                % (glyph, oldLocation),
-                location,
+        self.rules.append(
+            ChainContextualRule(
+                self.SUBTABLE_BREAK_,
+                self.SUBTABLE_BREAK_,
+                self.SUBTABLE_BREAK_,
+                [self.SUBTABLE_BREAK_],
             )
-        self.glyphClassDefs_[glyph] = (glyphClass, location)
+        )
 
-    def add_glyphClassDef(
-        self, location, baseGlyphs, ligatureGlyphs, markGlyphs, componentGlyphs
+    def newSubtable_(self, chaining=True):
+        subtablename = f"Context{self.subtable_type}"
+        if chaining:
+            subtablename = "Chain" + subtablename
+        st = getattr(ot, subtablename)()  # ot.ChainContextPos()/ot.ChainSubst()/etc.
+        setattr(st, f"{self.subtable_type}Count", 0)
+        setattr(st, f"{self.subtable_type}LookupRecord", [])
+        return st
+
+    # Format 1 and format 2 GSUB5/GSUB6/GPOS7/GPOS8 rulesets and rules form a family:
+    #
+    #       format 1 ruleset      format 1 rule      format 2 ruleset      format 2 rule
+    # GSUB5 SubRuleSet            SubRule            SubClassSet           SubClassRule
+    # GSUB6 ChainSubRuleSet       ChainSubRule       ChainSubClassSet      ChainSubClassRule
+    # GPOS7 PosRuleSet            PosRule            PosClassSet           PosClassRule
+    # GPOS8 ChainPosRuleSet       ChainPosRule       ChainPosClassSet      ChainPosClassRule
+    #
+    # The following functions generate the attribute names and subtables according
+    # to this naming convention.
+    def ruleSetAttr_(self, format=1, chaining=True):
+        if format == 1:
+            formatType = "Rule"
+        elif format == 2:
+            formatType = "Class"
+        else:
+            raise AssertionError(formatType)
+        subtablename = f"{self.subtable_type[0:3]}{formatType}Set"  # Sub, not Subst.
+        if chaining:
+            subtablename = "Chain" + subtablename
+        return subtablename
+
+    def ruleAttr_(self, format=1, chaining=True):
+        if format == 1:
+            formatType = ""
+        elif format == 2:
+            formatType = "Class"
+        else:
+            raise AssertionError(formatType)
+        subtablename = f"{self.subtable_type[0:3]}{formatType}Rule"  # Sub, not Subst.
+        if chaining:
+            subtablename = "Chain" + subtablename
+        return subtablename
+
+    def newRuleSet_(self, format=1, chaining=True):
+        st = getattr(
+            ot, self.ruleSetAttr_(format, chaining)
+        )()  # ot.ChainPosRuleSet()/ot.SubRuleSet()/etc.
+        st.populateDefaults()
+        return st
+
+    def newRule_(self, format=1, chaining=True):
+        st = getattr(
+            ot, self.ruleAttr_(format, chaining)
+        )()  # ot.ChainPosClassRule()/ot.SubClassRule()/etc.
+        st.populateDefaults()
+        return st
+
+    def attachSubtableWithCount_(
+        self, st, subtable_name, count_name, existing=None, index=None, chaining=False
     ):
-        for glyph in baseGlyphs:
-            self.setGlyphClass_(location, glyph, 1)
-        for glyph in ligatureGlyphs:
-            self.setGlyphClass_(location, glyph, 2)
-        for glyph in markGlyphs:
-            self.setGlyphClass_(location, glyph, 3)
-        for glyph in componentGlyphs:
-            self.setGlyphClass_(location, glyph, 4)
+        if chaining:
+            subtable_name = "Chain" + subtable_name
+            count_name = "Chain" + count_name
 
-    def add_ligatureCaretByIndex_(self, location, glyphs, carets):
-        for glyph in glyphs:
-            if glyph not in self.ligCaretPoints_:
-                self.ligCaretPoints_[glyph] = carets
+        if not hasattr(st, count_name):
+            setattr(st, count_name, 0)
+            setattr(st, subtable_name, [])
 
-    def makeLigCaret(self, location, caret):
-        if not isinstance(caret, VariableScalar):
-            return caret
-        default, device = self.makeVariablePos(location, caret)
-        if device is not None:
-            return (default, device)
-        return default
+        if existing:
+            new_subtable = existing
+        else:
+            # Create a new, empty subtable from otTables
+            new_subtable = getattr(ot, subtable_name)()
 
-    def add_ligatureCaretByPos_(self, location, glyphs, carets):
-        carets = [self.makeLigCaret(location, caret) for caret in carets]
-        for glyph in glyphs:
-            if glyph not in self.ligCaretCoords_:
-                self.ligCaretCoords_[glyph] = carets
+        setattr(st, count_name, getattr(st, count_name) + 1)
 
-    def add_name_record(self, location, nameID, platformID, platEncID, langID, string):
-        self.names_.append([nameID, platformID, platEncID, langID, string])
+        if index:
+            getattr(st, subtable_name).insert(index, new_subtable)
+        else:
+            getattr(st, subtable_name).append(new_subtable)
 
-    def add_os2_field(self, key, value):
-        self.os2_[key] = value
+        return new_subtable
 
-    def add_hhea_field(self, key, value):
-        self.hhea_[key] = value
+    def newLookupRecord_(self, st):
+        return self.attachSubtableWithCount_(
+            st,
+            f"{self.subtable_type}LookupRecord",
+            f"{self.subtable_type}Count",
+            chaining=False,
+        )  # Oddly, it isn't ChainSubstLookupRecord
 
-    def add_vhea_field(self, key, value):
-        self.vhea_[key] = value
 
-    def add_conditionset(self, location, key, value):
-        if "fvar" not in self.font:
-            raise FeatureLibError(
-                "Cannot add feature variations to a font without an 'fvar' table",
-                location,
-            )
+class ChainContextPosBuilder(ChainContextualBuilder):
+    """Builds a Chained Contextual Positioning (GPOS8) lookup.
 
-        # Normalize
-        axisMap = {
-            axis.axisTag: (axis.minValue, axis.defaultValue, axis.maxValue)
-            for axis in self.axes
+    Users are expected to manually add rules to the ``rules`` attribute after
+    the object has been initialized, e.g.::
+
+        # pos [A B] [C D] x' lookup lu1 y' z' lookup lu2 E;
+
+        prefix  = [ ["A", "B"], ["C", "D"] ]
+        suffix  = [ ["E"] ]
+        glyphs  = [ ["x"], ["y"], ["z"] ]
+        lookups = [ [lu1], None,  [lu2] ]
+        builder.rules.append( (prefix, glyphs, suffix, lookups) )
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        rules: A list of tuples representing the rules in this lookup.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GPOS", 8)
+        self.rules = []
+        self.subtable_type = "Pos"
+
+    def find_chainable_single_pos(self, lookups, glyphs, value):
+        """Helper for add_single_pos_chained_()"""
+        res = None
+        for lookup in lookups[::-1]:
+            if lookup == self.SUBTABLE_BREAK_:
+                return res
+            if isinstance(lookup, SinglePosBuilder) and all(
+                lookup.can_add(glyph, value) for glyph in glyphs
+            ):
+                res = lookup
+        return res
+
+
+class ChainContextSubstBuilder(ChainContextualBuilder):
+    """Builds a Chained Contextual Substitution (GSUB6) lookup.
+
+    Users are expected to manually add rules to the ``rules`` attribute after
+    the object has been initialized, e.g.::
+
+        # sub [A B] [C D] x' lookup lu1 y' z' lookup lu2 E;
+
+        prefix  = [ ["A", "B"], ["C", "D"] ]
+        suffix  = [ ["E"] ]
+        glyphs  = [ ["x"], ["y"], ["z"] ]
+        lookups = [ [lu1], None,  [lu2] ]
+        builder.rules.append( (prefix, glyphs, suffix, lookups) )
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        rules: A list of tuples representing the rules in this lookup.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GSUB", 6)
+        self.rules = []  # (prefix, input, suffix, lookups)
+        self.subtable_type = "Subst"
+
+    def getAlternateGlyphs(self):
+        result = {}
+        for rule in self.rules:
+            if rule.is_subtable_break:
+                continue
+            for lookups in rule.lookups:
+                if not isinstance(lookups, list):
+                    lookups = [lookups]
+                for lookup in lookups:
+                    if lookup is not None:
+                        alts = lookup.getAlternateGlyphs()
+                        for glyph, replacements in alts.items():
+                            alts_for_glyph = result.setdefault(glyph, [])
+                            alts_for_glyph.extend(
+                                g for g in replacements if g not in alts_for_glyph
+                            )
+        return result
+
+    def find_chainable_subst(self, mapping, builder_class):
+        """Helper for add_{single,multi}_subst_chained_()"""
+        res = None
+        for rule in self.rules[::-1]:
+            if rule.is_subtable_break:
+                return res
+            for sub in rule.lookups:
+                if isinstance(sub, builder_class) and not any(
+                    g in mapping and mapping[g] != sub.mapping[g] for g in sub.mapping
+                ):
+                    res = sub
+        return res
+
+    def find_chainable_ligature_subst(self, glyphs, replacement):
+        """Helper for add_ligature_subst_chained_()"""
+        res = None
+        for rule in self.rules[::-1]:
+            if rule.is_subtable_break:
+                return res
+            for sub in rule.lookups:
+                if not isinstance(sub, LigatureSubstBuilder):
+                    continue
+                if all(
+                    sub.ligatures.get(seq, replacement) == replacement
+                    for seq in itertools.product(*glyphs)
+                ):
+                    res = sub
+        return res
+
+
+class LigatureSubstBuilder(LookupBuilder):
+    """Builds a Ligature Substitution (GSUB4) lookup.
+
+    Users are expected to manually add ligatures to the ``ligatures``
+    attribute after the object has been initialized, e.g.::
+
+        # sub f i by f_i;
+        builder.ligatures[("f","f","i")] = "f_f_i"
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        ligatures: An ordered dictionary mapping a tuple of glyph names to the
+            ligature glyphname.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GSUB", 4)
+        self.ligatures = OrderedDict()  # {('f','f','i'): 'f_f_i'}
+
+    def equals(self, other):
+        return LookupBuilder.equals(self, other) and self.ligatures == other.ligatures
+
+    def build(self):
+        """Build the lookup.
+
+        Returns:
+            An ``otTables.Lookup`` object representing the ligature
+            substitution lookup.
+        """
+        subtables = self.build_subst_subtables(
+            self.ligatures, buildLigatureSubstSubtable
+        )
+        return self.buildLookup_(subtables)
+
+    def getAlternateGlyphs(self):
+        # https://github.com/fonttools/fonttools/issues/3845
+        return {
+            components[0]: [ligature]
+            for components, ligature in self.ligatures.items()
+            if len(components) == 1
         }
 
-        value = {
-            tag: (
-                normalizeValue(bottom, axisMap[tag]),
-                normalizeValue(top, axisMap[tag]),
-            )
-            for tag, (bottom, top) in value.items()
+    def add_subtable_break(self, location):
+        self.ligatures[(self.SUBTABLE_BREAK_, location)] = self.SUBTABLE_BREAK_
+
+
+class MultipleSubstBuilder(LookupBuilder):
+    """Builds a Multiple Substitution (GSUB2) lookup.
+
+    Users are expected to manually add substitutions to the ``mapping``
+    attribute after the object has been initialized, e.g.::
+
+        # sub uni06C0 by uni06D5.fina hamza.above;
+        builder.mapping["uni06C0"] = [ "uni06D5.fina", "hamza.above"]
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        mapping: An ordered dictionary mapping a glyph name to a list of
+            substituted glyph names.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GSUB", 2)
+        self.mapping = OrderedDict()
+
+    def equals(self, other):
+        return LookupBuilder.equals(self, other) and self.mapping == other.mapping
+
+    def build(self):
+        subtables = self.build_subst_subtables(self.mapping, buildMultipleSubstSubtable)
+        return self.buildLookup_(subtables)
+
+    def getAlternateGlyphs(self):
+        # https://github.com/fonttools/fonttools/issues/3845
+        return {
+            glyph: replacements
+            for glyph, replacements in self.mapping.items()
+            if len(replacements) == 1
         }
 
-        # NOTE: This might result in rounding errors (off-by-ones) compared to
-        # rules in Designspace files, since we're working with what's in the
-        # `avar` table rather than the original values.
-        if "avar" in self.font:
-            mapping = self.font["avar"].segments
-            value = {
-                axis: tuple(
-                    piecewiseLinearMap(v, mapping[axis]) if axis in mapping else v
-                    for v in condition_range
-                )
-                for axis, condition_range in value.items()
+    def add_subtable_break(self, location):
+        self.mapping[(self.SUBTABLE_BREAK_, location)] = self.SUBTABLE_BREAK_
+
+
+class CursivePosBuilder(LookupBuilder):
+    """Builds a Cursive Positioning (GPOS3) lookup.
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        attachments: An ordered dictionary mapping a glyph name to a two-element
+            tuple of ``otTables.Anchor`` objects.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GPOS", 3)
+        self.attachments = {}
+
+    def equals(self, other):
+        return (
+            LookupBuilder.equals(self, other) and self.attachments == other.attachments
+        )
+
+    def add_attachment(self, location, glyphs, entryAnchor, exitAnchor):
+        """Adds attachment information to the cursive positioning lookup.
+
+        Args:
+            location: A string or tuple representing the location in the
+                original source which produced this lookup. (Unused.)
+            glyphs: A list of glyph names sharing these entry and exit
+                anchor locations.
+            entryAnchor: A ``otTables.Anchor`` object representing the
+                entry anchor, or ``None`` if no entry anchor is present.
+            exitAnchor: A ``otTables.Anchor`` object representing the
+                exit anchor, or ``None`` if no exit anchor is present.
+        """
+        for glyph in glyphs:
+            self.attachments[glyph] = (entryAnchor, exitAnchor)
+
+    def build(self):
+        """Build the lookup.
+
+        Returns:
+            An ``otTables.Lookup`` object representing the cursive
+            positioning lookup.
+        """
+        attachments = [{}]
+        for key in self.attachments:
+            if key[0] == self.SUBTABLE_BREAK_:
+                attachments.append({})
+            else:
+                attachments[-1][key] = self.attachments[key]
+        subtables = [buildCursivePosSubtable(s, self.glyphMap) for s in attachments]
+        return self.buildLookup_(subtables)
+
+    def add_subtable_break(self, location):
+        self.attachments[(self.SUBTABLE_BREAK_, location)] = (
+            self.SUBTABLE_BREAK_,
+            self.SUBTABLE_BREAK_,
+        )
+
+
+class MarkBasePosBuilder(LookupBuilder):
+    """Builds a Mark-To-Base Positioning (GPOS4) lookup.
+
+    Users are expected to manually add marks and bases to the ``marks``
+    and ``bases`` attributes after the object has been initialized, e.g.::
+
+        builder.marks["acute"]   = (0, a1)
+        builder.marks["grave"]   = (0, a1)
+        builder.marks["cedilla"] = (1, a2)
+        builder.bases["a"] = {0: a3, 1: a5}
+        builder.bases["b"] = {0: a4, 1: a5}
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        marks: An dictionary mapping a glyph name to a two-element
+            tuple containing a mark class ID and ``otTables.Anchor`` object.
+        bases: An dictionary mapping a glyph name to a dictionary of
+            mark class IDs and ``otTables.Anchor`` object.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GPOS", 4)
+        self.marks = {}  # glyphName -> (markClassName, anchor)
+        self.bases = {}  # glyphName -> {markClassName: anchor}
+        self.subtables_ = []
+
+    def get_subtables_(self):
+        subtables_ = self.subtables_
+        if self.bases or self.marks:
+            subtables_.append((self.marks, self.bases))
+        return subtables_
+
+    def equals(self, other):
+        return (
+            LookupBuilder.equals(self, other)
+            and self.get_subtables_() == other.get_subtables_()
+        )
+
+    def inferGlyphClasses(self):
+        result = {}
+        for marks, bases in self.get_subtables_():
+            result.update({glyph: 1 for glyph in bases})
+            result.update({glyph: 3 for glyph in marks})
+        return result
+
+    def build(self):
+        """Build the lookup.
+
+        Returns:
+            An ``otTables.Lookup`` object representing the mark-to-base
+            positioning lookup.
+        """
+        subtables = []
+        for subtable in self.get_subtables_():
+            markClasses = self.buildMarkClasses_(subtable[0])
+            marks = {}
+            for mark, (mc, anchor) in subtable[0].items():
+                if mc not in markClasses:
+                    raise ValueError(
+                        "Mark class %s not found for mark glyph %s" % (mc, mark)
+                    )
+                marks[mark] = (markClasses[mc], anchor)
+            bases = {}
+            for glyph, anchors in subtable[1].items():
+                bases[glyph] = {}
+                for mc, anchor in anchors.items():
+                    if mc not in markClasses:
+                        raise ValueError(
+                            "Mark class %s not found for base glyph %s" % (mc, glyph)
+                        )
+                    bases[glyph][markClasses[mc]] = anchor
+            subtables.append(buildMarkBasePosSubtable(marks, bases, self.glyphMap))
+        return self.buildLookup_(subtables)
+
+    def add_subtable_break(self, location):
+        self.subtables_.append((self.marks, self.bases))
+        self.marks = {}
+        self.bases = {}
+
+
+class MarkLigPosBuilder(LookupBuilder):
+    """Builds a Mark-To-Ligature Positioning (GPOS5) lookup.
+
+    Users are expected to manually add marks and bases to the ``marks``
+    and ``ligatures`` attributes after the object has been initialized, e.g.::
+
+        builder.marks["acute"]   = (0, a1)
+        builder.marks["grave"]   = (0, a1)
+        builder.marks["cedilla"] = (1, a2)
+        builder.ligatures["f_i"] = [
+            { 0: a3, 1: a5 }, # f
+            { 0: a4, 1: a5 }  # i
+        ]
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        marks: An dictionary mapping a glyph name to a two-element
+            tuple containing a mark class ID and ``otTables.Anchor`` object.
+        ligatures: An dictionary mapping a glyph name to an array with one
+            element for each ligature component. Each array element should be
+            a dictionary mapping mark class IDs to ``otTables.Anchor`` objects.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GPOS", 5)
+        self.marks = {}  # glyphName -> (markClassName, anchor)
+        self.ligatures = {}  # glyphName -> [{markClassName: anchor}, ...]
+        self.subtables_ = []
+
+    def get_subtables_(self):
+        subtables_ = self.subtables_
+        if self.ligatures or self.marks:
+            subtables_.append((self.marks, self.ligatures))
+        return subtables_
+
+    def equals(self, other):
+        return (
+            LookupBuilder.equals(self, other)
+            and self.get_subtables_() == other.get_subtables_()
+        )
+
+    def inferGlyphClasses(self):
+        result = {}
+        for marks, ligatures in self.get_subtables_():
+            result.update({glyph: 2 for glyph in ligatures})
+            result.update({glyph: 3 for glyph in marks})
+        return result
+
+    def build(self):
+        """Build the lookup.
+
+        Returns:
+            An ``otTables.Lookup`` object representing the mark-to-ligature
+            positioning lookup.
+        """
+        subtables = []
+        for subtable in self.get_subtables_():
+            markClasses = self.buildMarkClasses_(subtable[0])
+            marks = {
+                mark: (markClasses[mc], anchor)
+                for mark, (mc, anchor) in subtable[0].items()
+            }
+            ligs = {}
+            for lig, components in subtable[1].items():
+                ligs[lig] = []
+                for c in components:
+                    ligs[lig].append({markClasses[mc]: a for mc, a in c.items()})
+            subtables.append(buildMarkLigPosSubtable(marks, ligs, self.glyphMap))
+        return self.buildLookup_(subtables)
+
+    def add_subtable_break(self, location):
+        self.subtables_.append((self.marks, self.ligatures))
+        self.marks = {}
+        self.ligatures = {}
+
+
+class MarkMarkPosBuilder(LookupBuilder):
+    """Builds a Mark-To-Mark Positioning (GPOS6) lookup.
+
+    Users are expected to manually add marks and bases to the ``marks``
+    and ``baseMarks`` attributes after the object has been initialized, e.g.::
+
+        builder.marks["acute"]     = (0, a1)
+        builder.marks["grave"]     = (0, a1)
+        builder.marks["cedilla"]   = (1, a2)
+        builder.baseMarks["acute"] = {0: a3}
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        marks: An dictionary mapping a glyph name to a two-element
+            tuple containing a mark class ID and ``otTables.Anchor`` object.
+        baseMarks: An dictionary mapping a glyph name to a dictionary
+            containing one item: a mark class ID and a ``otTables.Anchor`` object.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GPOS", 6)
+        self.marks = {}  # glyphName -> (markClassName, anchor)
+        self.baseMarks = {}  # glyphName -> {markClassName: anchor}
+        self.subtables_ = []
+
+    def get_subtables_(self):
+        subtables_ = self.subtables_
+        if self.baseMarks or self.marks:
+            subtables_.append((self.marks, self.baseMarks))
+        return subtables_
+
+    def equals(self, other):
+        return (
+            LookupBuilder.equals(self, other)
+            and self.get_subtables_() == other.get_subtables_()
+        )
+
+    def inferGlyphClasses(self):
+        result = {}
+        for marks, baseMarks in self.get_subtables_():
+            result.update({glyph: 3 for glyph in baseMarks})
+            result.update({glyph: 3 for glyph in marks})
+        return result
+
+    def build(self):
+        """Build the lookup.
+
+        Returns:
+            An ``otTables.Lookup`` object representing the mark-to-mark
+            positioning lookup.
+        """
+        subtables = []
+        for subtable in self.get_subtables_():
+            markClasses = self.buildMarkClasses_(subtable[0])
+            markClassList = sorted(markClasses.keys(), key=markClasses.get)
+            marks = {
+                mark: (markClasses[mc], anchor)
+                for mark, (mc, anchor) in subtable[0].items()
             }
 
-        self.conditionsets_[key] = value
+            st = ot.MarkMarkPos()
+            st.Format = 1
+            st.ClassCount = len(markClasses)
+            st.Mark1Coverage = buildCoverage(marks, self.glyphMap)
+            st.Mark2Coverage = buildCoverage(subtable[1], self.glyphMap)
+            st.Mark1Array = buildMarkArray(marks, self.glyphMap)
+            st.Mark2Array = ot.Mark2Array()
+            st.Mark2Array.Mark2Count = len(st.Mark2Coverage.glyphs)
+            st.Mark2Array.Mark2Record = []
+            for base in st.Mark2Coverage.glyphs:
+                anchors = [subtable[1][base].get(mc) for mc in markClassList]
+                st.Mark2Array.Mark2Record.append(buildMark2Record(anchors))
+            subtables.append(st)
+        return self.buildLookup_(subtables)
 
-    def makeVariablePos(self, location, varscalar):
-        if not self.varstorebuilder:
-            raise FeatureLibError(
-                "Can't define a variable scalar in a non-variable font", location
-            )
+    def add_subtable_break(self, location):
+        self.subtables_.append((self.marks, self.baseMarks))
+        self.marks = {}
+        self.baseMarks = {}
 
-        varscalar.axes = self.axes
-        if not varscalar.does_vary:
-            return varscalar.default, None
 
-        try:
-            default, index = varscalar.add_to_variation_store(
-                self.varstorebuilder, self.model_cache, self.font.get("avar")
-            )
-        except VarLibError as e:
-            raise FeatureLibError(
-                "Failed to compute deltas for variable scalar", location
-            ) from e
+class ReverseChainSingleSubstBuilder(LookupBuilder):
+    """Builds a Reverse Chaining Contextual Single Substitution (GSUB8) lookup.
 
-        device = None
-        if index is not None and index != 0xFFFFFFFF:
-            device = buildVarDevTable(index)
+    Users are expected to manually add substitutions to the ``substitutions``
+    attribute after the object has been initialized, e.g.::
 
-        return default, device
+        # reversesub [a e n] d' by d.alt;
+        prefix = [ ["a", "e", "n"] ]
+        suffix = []
+        mapping = { "d": "d.alt" }
+        builder.substitutions.append( (prefix, suffix, mapping) )
 
-    def makeAnchorPos(self, varscalar, deviceTable, location):
-        device = None
-        if not isinstance(varscalar, VariableScalar):
-            if deviceTable is not None:
-                device = otl.buildDevice(dict(deviceTable))
-            return varscalar, device
-        default, device = self.makeVariablePos(location, varscalar)
-        if device is not None and deviceTable is not None:
-            raise FeatureLibError(
-                "Can't define a device coordinate and variable scalar", location
-            )
-        return default, device
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        substitutions: A three-element tuple consisting of a prefix sequence,
+            a suffix sequence, and a dictionary of single substitutions.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
 
-    def makeOpenTypeAnchor(self, location, anchor):
-        """ast.Anchor --> otTables.Anchor"""
-        if anchor is None:
-            return None
-        deviceX, deviceY = None, None
-        if anchor.xDeviceTable is not None:
-            deviceX = otl.buildDevice(dict(anchor.xDeviceTable))
-        if anchor.yDeviceTable is not None:
-            deviceY = otl.buildDevice(dict(anchor.yDeviceTable))
-        x, deviceX = self.makeAnchorPos(anchor.x, anchor.xDeviceTable, location)
-        y, deviceY = self.makeAnchorPos(anchor.y, anchor.yDeviceTable, location)
-        otlanchor = otl.buildAnchor(x, y, anchor.contourpoint, deviceX, deviceY)
-        return otlanchor
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GSUB", 8)
+        self.rules = []  # (prefix, suffix, mapping)
 
-    _VALUEREC_ATTRS = {
-        name[0].lower() + name[1:]: (name, isDevice)
-        for _, name, isDevice, _ in otBase.valueRecordFormat
-        if not name.startswith("Reserved")
-    }
+    def equals(self, other):
+        return LookupBuilder.equals(self, other) and self.rules == other.rules
 
-    def makeOpenTypeValueRecord(self, location, v, pairPosContext):
-        """ast.ValueRecord --> otBase.ValueRecord"""
-        if not v:
-            return None
+    def build(self):
+        """Build the lookup.
 
-        vr = {}
-        for astName, (otName, isDevice) in self._VALUEREC_ATTRS.items():
-            val = getattr(v, astName, None)
-            if not val:
+        Returns:
+            An ``otTables.Lookup`` object representing the chained
+            contextual substitution lookup.
+        """
+        subtables = []
+        for prefix, suffix, mapping in self.rules:
+            st = ot.ReverseChainSingleSubst()
+            st.Format = 1
+            self.setBacktrackCoverage_(prefix, st)
+            self.setLookAheadCoverage_(suffix, st)
+            st.Coverage = buildCoverage(mapping.keys(), self.glyphMap)
+            st.GlyphCount = len(mapping)
+            st.Substitute = [mapping[g] for g in st.Coverage.glyphs]
+            subtables.append(st)
+        return self.buildLookup_(subtables)
+
+    def add_subtable_break(self, location):
+        # Nothing to do here, each substitution is in its own subtable.
+        pass
+
+
+class AnySubstBuilder(LookupBuilder):
+    """A temporary builder for Single, Multiple, or Ligature substitution lookup.
+
+    Users are expected to manually add substitutions to the ``mapping``
+    attribute after the object has been initialized, e.g.::
+
+        # sub x by y;
+        builder.mapping[("x",)] = ("y",)
+        # sub a by b c;
+        builder.mapping[("a",)] = ("b", "c")
+        # sub f i by f_i;
+        builder.mapping[("f", "i")] = ("f_i",)
+
+    Then call `promote_lookup_type()` to convert this builder into the
+    appropriate type of substitution lookup builder. This would promote single
+    substitutions to either multiple or ligature substitutions, depending on the
+    rest of the rules in the mapping.
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        mapping: An ordered dictionary mapping a tuple of glyph names to another
+            tuple of glyph names.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GSUB", 0)
+        self.mapping = OrderedDict()
+
+    def _add_to_single_subst(self, builder, key, value):
+        if key[0] != self.SUBTABLE_BREAK_:
+            key = key[0]
+        builder.mapping[key] = value[0]
+
+    def _add_to_multiple_subst(self, builder, key, value):
+        if key[0] != self.SUBTABLE_BREAK_:
+            key = key[0]
+        builder.mapping[key] = value
+
+    def _add_to_ligature_subst(self, builder, key, value):
+        builder.ligatures[key] = value[0]
+
+    def can_add_mapping(self, mapping) -> bool:
+        if mapping is None:
+            return True
+        # single sub rules can be treated as (degenerate) liga-or-multi sub
+        # rules, but multi and liga sub rules themselves have incompatible
+        # representations. It is uncommon that these are in the same set of
+        # rules, but it happens.
+        is_multi = any(len(v) > 1 for v in mapping.values())
+        is_liga = any(len(k) > 1 for k in mapping.keys())
+
+        has_existing_multi = False
+        has_existing_liga = False
+
+        for k, v in self.mapping.items():
+            if k[0] == self.SUBTABLE_BREAK_:
                 continue
-            if isDevice:
-                vr[otName] = otl.buildDevice(dict(val))
-            elif isinstance(val, VariableScalar):
-                otDeviceName = otName[0:4] + "Device"
-                feaDeviceName = otDeviceName[0].lower() + otDeviceName[1:]
-                if getattr(v, feaDeviceName):
-                    raise FeatureLibError(
-                        "Can't define a device coordinate and variable scalar", location
-                    )
-                vr[otName], device = self.makeVariablePos(location, val)
-                if device is not None:
-                    vr[otDeviceName] = device
-            else:
-                vr[otName] = val
+            if len(k) > 1:
+                has_existing_liga = True
+            if len(v) > 1:
+                has_existing_multi = True
 
-        if pairPosContext and not vr:
-            vr = {"YAdvance": 0} if v.vertical else {"XAdvance": 0}
-        valRec = otl.buildValue(vr)
-        return valRec
+        can_reuse = not (has_existing_multi and is_liga) and not (
+            has_existing_liga and is_multi
+        )
+        return can_reuse
+
+    def promote_lookup_type(self, is_named_lookup):
+        # https://github.com/fonttools/fonttools/issues/612
+        # A multiple substitution may have a single destination, in which case
+        # it will look just like a single substitution. So if there are both
+        # multiple and single substitutions, upgrade all the single ones to
+        # multiple substitutions. Similarly, a ligature substitution may have a
+        # single source glyph, so if there are both ligature and single
+        # substitutions, upgrade all the single ones to ligature substitutions.
+        builder_classes = []
+        for key, value in self.mapping.items():
+            if key[0] == self.SUBTABLE_BREAK_:
+                builder_classes.append(None)
+            elif len(key) == 1 and len(value) == 1:
+                builder_classes.append(SingleSubstBuilder)
+            elif len(key) == 1 and len(value) != 1:
+                builder_classes.append(MultipleSubstBuilder)
+            elif len(key) > 1 and len(value) == 1:
+                builder_classes.append(LigatureSubstBuilder)
+            else:
+                assert False, "Should not happen"
+
+        has_multiple = any(b is MultipleSubstBuilder for b in builder_classes)
+        has_ligature = any(b is LigatureSubstBuilder for b in builder_classes)
+
+        # If we have mixed single and multiple substitutions,
+        # upgrade all single substitutions to multiple substitutions.
+        to_multiple = has_multiple and not has_ligature
+
+        # If we have mixed single and ligature substitutions,
+        # upgrade all single substitutions to ligature substitutions.
+        to_ligature = has_ligature and not has_multiple
+
+        # If we have only single substitutions, we can keep them as is.
+        to_single = not has_ligature and not has_multiple
+
+        ret = []
+        if to_single:
+            builder = SingleSubstBuilder(self.font, self.location)
+            for key, value in self.mapping.items():
+                self._add_to_single_subst(builder, key, value)
+            ret = [builder]
+        elif to_multiple:
+            builder = MultipleSubstBuilder(self.font, self.location)
+            for key, value in self.mapping.items():
+                self._add_to_multiple_subst(builder, key, value)
+            ret = [builder]
+        elif to_ligature:
+            builder = LigatureSubstBuilder(self.font, self.location)
+            for key, value in self.mapping.items():
+                self._add_to_ligature_subst(builder, key, value)
+            ret = [builder]
+        elif is_named_lookup:
+            # This is a named lookup with mixed substitutions that can’t be promoted,
+            # since we can’t split it into multiple lookups, we return None here to
+            # signal that to the caller
+            return None
+        else:
+            curr_builder = None
+            for builder_class, (key, value) in zip(
+                builder_classes, self.mapping.items()
+            ):
+                if curr_builder is None or type(curr_builder) is not builder_class:
+                    curr_builder = builder_class(self.font, self.location)
+                    ret.append(curr_builder)
+                if builder_class is SingleSubstBuilder:
+                    self._add_to_single_subst(curr_builder, key, value)
+                elif builder_class is MultipleSubstBuilder:
+                    self._add_to_multiple_subst(curr_builder, key, value)
+                elif builder_class is LigatureSubstBuilder:
+                    self._add_to_ligature_subst(curr_builder, key, value)
+                else:
+                    assert False, "Should not happen"
+
+        for builder in ret:
+            builder.extension = self.extension
+            builder.lookupflag = self.lookupflag
+            builder.markFilterSet = self.markFilterSet
+        return ret
+
+    def equals(self, other):
+        return LookupBuilder.equals(self, other) and self.mapping == other.mapping
+
+    def build(self):
+        assert False
+
+    def getAlternateGlyphs(self):
+        return {
+            key[0]: value
+            for key, value in self.mapping.items()
+            if len(key) == 1 and len(value) == 1
+        }
+
+    def add_subtable_break(self, location):
+        self.mapping[(self.SUBTABLE_BREAK_, location)] = self.SUBTABLE_BREAK_
+
+
+class SingleSubstBuilder(LookupBuilder):
+    """Builds a Single Substitution (GSUB1) lookup.
+
+    Users are expected to manually add substitutions to the ``mapping``
+    attribute after the object has been initialized, e.g.::
+
+        # sub x by y;
+        builder.mapping["x"] = "y"
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        mapping: A dictionary mapping a single glyph name to another glyph name.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GSUB", 1)
+        self.mapping = OrderedDict()
+
+    def equals(self, other):
+        return LookupBuilder.equals(self, other) and self.mapping == other.mapping
+
+    def build(self):
+        """Build the lookup.
+
+        Returns:
+            An ``otTables.Lookup`` object representing the multiple
+            substitution lookup.
+        """
+        subtables = self.build_subst_subtables(self.mapping, buildSingleSubstSubtable)
+        return self.buildLookup_(subtables)
+
+    def getAlternateGlyphs(self):
+        return {glyph: [repl] for glyph, repl in self.mapping.items()}
+
+    def add_subtable_break(self, location):
+        self.mapping[(self.SUBTABLE_BREAK_, location)] = self.SUBTABLE_BREAK_
+
+
+class ClassPairPosSubtableBuilder(object):
+    """Builds class-based Pair Positioning (GPOS2 format 2) subtables.
+
+    Note that this does *not* build a GPOS2 ``otTables.Lookup`` directly,
+    but builds a list of ``otTables.PairPos`` subtables. It is used by the
+    :class:`PairPosBuilder` below.
+
+    Attributes:
+        builder (PairPosBuilder): A pair positioning lookup builder.
+    """
+
+    def __init__(self, builder):
+        self.builder_ = builder
+        self.classDef1_, self.classDef2_ = None, None
+        self.values_ = {}  # (glyphclass1, glyphclass2) --> (value1, value2)
+        self.forceSubtableBreak_ = False
+        self.subtables_ = []
+
+    def addPair(self, gc1, value1, gc2, value2):
+        """Add a pair positioning rule.
+
+        Args:
+            gc1: A set of glyph names for the "left" glyph
+            value1: An ``otTables.ValueRecord`` object for the left glyph's
+                positioning.
+            gc2: A set of glyph names for the "right" glyph
+            value2: An ``otTables.ValueRecord`` object for the right glyph's
+                positioning.
+        """
+        mergeable = (
+            not self.forceSubtableBreak_
+            and self.classDef1_ is not None
+            and self.classDef1_.canAdd(gc1)
+            and self.classDef2_ is not None
+            and self.classDef2_.canAdd(gc2)
+        )
+        if not mergeable:
+            self.flush_()
+            self.classDef1_ = ClassDefBuilder(useClass0=True)
+            self.classDef2_ = ClassDefBuilder(useClass0=False)
+            self.values_ = {}
+        self.classDef1_.add(gc1)
+        self.classDef2_.add(gc2)
+        self.values_[(gc1, gc2)] = (value1, value2)
+
+    def addSubtableBreak(self):
+        """Add an explicit subtable break at this point."""
+        self.forceSubtableBreak_ = True
+
+    def subtables(self):
+        """Return the list of ``otTables.PairPos`` subtables constructed."""
+        self.flush_()
+        return self.subtables_
+
+    def flush_(self):
+        if self.classDef1_ is None or self.classDef2_ is None:
+            return
+        st = buildPairPosClassesSubtable(self.values_, self.builder_.glyphMap)
+        if st.Coverage is None:
+            return
+        self.subtables_.append(st)
+        self.forceSubtableBreak_ = False
+
+
+class PairPosBuilder(LookupBuilder):
+    """Builds a Pair Positioning (GPOS2) lookup.
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        pairs: An array of class-based pair positioning tuples. Usually
+            manipulated with the :meth:`addClassPair` method below.
+        glyphPairs: A dictionary mapping a tuple of glyph names to a tuple
+            of ``otTables.ValueRecord`` objects. Usually manipulated with the
+            :meth:`addGlyphPair` method below.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GPOS", 2)
+        self.pairs = []  # [(gc1, value1, gc2, value2)*]
+        self.glyphPairs = {}  # (glyph1, glyph2) --> (value1, value2)
+        self.locations = {}  # (gc1, gc2) --> (filepath, line, column)
+
+    def addClassPair(self, location, glyphclass1, value1, glyphclass2, value2):
+        """Add a class pair positioning rule to the current lookup.
+
+        Args:
+            location: A string or tuple representing the location in the
+                original source which produced this rule. Unused.
+            glyphclass1: A set of glyph names for the "left" glyph in the pair.
+            value1: A ``otTables.ValueRecord`` for positioning the left glyph.
+            glyphclass2: A set of glyph names for the "right" glyph in the pair.
+            value2: A ``otTables.ValueRecord`` for positioning the right glyph.
+        """
+        self.pairs.append((glyphclass1, value1, glyphclass2, value2))
+
+    def addGlyphPair(self, location, glyph1, value1, glyph2, value2):
+        """Add a glyph pair positioning rule to the current lookup.
+
+        Args:
+            location: A string or tuple representing the location in the
+                original source which produced this rule.
+            glyph1: A glyph name for the "left" glyph in the pair.
+            value1: A ``otTables.ValueRecord`` for positioning the left glyph.
+            glyph2: A glyph name for the "right" glyph in the pair.
+            value2: A ``otTables.ValueRecord`` for positioning the right glyph.
+        """
+        key = (glyph1, glyph2)
+        oldValue = self.glyphPairs.get(key, None)
+        if oldValue is not None:
+            # the Feature File spec explicitly allows specific pairs generated
+            # by an 'enum' rule to be overridden by preceding single pairs
+            otherLoc = self.locations[key]
+            log.debug(
+                "Already defined position for pair %s %s at %s; "
+                "choosing the first value",
+                glyph1,
+                glyph2,
+                otherLoc,
+            )
+        else:
+            self.glyphPairs[key] = (value1, value2)
+            self.locations[key] = location
+
+    def add_subtable_break(self, location):
+        self.pairs.append(
+            (
+                self.SUBTABLE_BREAK_,
+                self.SUBTABLE_BREAK_,
+                self.SUBTABLE_BREAK_,
+                self.SUBTABLE_BREAK_,
+            )
+        )
+
+    def equals(self, other):
+        return (
+            LookupBuilder.equals(self, other)
+            and self.glyphPairs == other.glyphPairs
+            and self.pairs == other.pairs
+        )
+
+    def build(self):
+        """Build the lookup.
+
+        Returns:
+            An ``otTables.Lookup`` object representing the pair positioning
+            lookup.
+        """
+        builders = {}
+        builder = ClassPairPosSubtableBuilder(self)
+        for glyphclass1, value1, glyphclass2, value2 in self.pairs:
+            if glyphclass1 is self.SUBTABLE_BREAK_:
+                builder.addSubtableBreak()
+                continue
+            builder.addPair(glyphclass1, value1, glyphclass2, value2)
+        subtables = []
+        if self.glyphPairs:
+            subtables.extend(buildPairPosGlyphs(self.glyphPairs, self.glyphMap))
+        subtables.extend(builder.subtables())
+        lookup = self.buildLookup_(subtables)
+
+        # Compact the lookup
+        # This is a good moment to do it because the compaction should create
+        # smaller subtables, which may prevent overflows from happening.
+        # Keep reading the value from the ENV until ufo2ft switches to the config system
+        level = self.font.cfg.get(
+            "fontTools.otlLib.optimize.gpos:COMPRESSION_LEVEL",
+            default=_compression_level_from_env(),
+        )
+        if level != 0:
+            log.info("Compacting GPOS...")
+            compact_lookup(self.font, level, lookup)
+
+        return lookup
+
+
+class SinglePosBuilder(LookupBuilder):
+    """Builds a Single Positioning (GPOS1) lookup.
+
+    Attributes:
+        font (``fontTools.TTLib.TTFont``): A font object.
+        location: A string or tuple representing the location in the original
+            source which produced this lookup.
+        mapping: A dictionary mapping a glyph name to a ``otTables.ValueRecord``
+            objects. Usually manipulated with the :meth:`add_pos` method below.
+        lookupflag (int): The lookup's flag
+        markFilterSet: Either ``None`` if no mark filtering set is used, or
+            an integer representing the filtering set to be used for this
+            lookup. If a mark filtering set is provided,
+            `LOOKUP_FLAG_USE_MARK_FILTERING_SET` will be set on the lookup's
+            flags.
+    """
+
+    def __init__(self, font, location):
+        LookupBuilder.__init__(self, font, location, "GPOS", 1)
+        self.locations = {}  # glyph -> (filename, line, column)
+        self.mapping = {}  # glyph -> ot.ValueRecord
+
+    def add_pos(self, location, glyph, otValueRecord):
+        """Add a single positioning rule.
+
+        Args:
+            location: A string or tuple representing the location in the
+                original source which produced this lookup.
+            glyph: A glyph name.
+            otValueRection: A ``otTables.ValueRecord`` used to position the
+                glyph.
+        """
+        if otValueRecord is None:
+            otValueRecord = ValueRecord()
+        if not self.can_add(glyph, otValueRecord):
+            otherLoc = self.locations[glyph]
+            raise OpenTypeLibError(
+                'Already defined different position for glyph "%s" at %s'
+                % (glyph, otherLoc),
+                location,
+            )
+        if otValueRecord:
+            self.mapping[glyph] = otValueRecord
+        self.locations[glyph] = location
+
+    def can_add(self, glyph, value):
+        assert isinstance(value, ValueRecord)
+        curValue = self.mapping.get(glyph)
+        return curValue is None or curValue == value
+
+    def equals(self, other):
+        return LookupBuilder.equals(self, other) and self.mapping == other.mapping
+
+    def build(self):
+        """Build the lookup.
+
+        Returns:
+            An ``otTables.Lookup`` object representing the single positioning
+            lookup.
+        """
+        subtables = buildSinglePos(self.mapping, self.glyphMap)
+        return self.buildLookup_(subtables)
+
+
+# GSUB
+
+
+def buildSingleSubstSubtable(mapping):
+    """Builds a single substitution (GSUB1) subtable.
+
+    Note that if you are implementing a layout compiler, you may find it more
+    flexible to use
+    :py:class:`fontTools.otlLib.lookupBuilders.SingleSubstBuilder` instead.
+
+    Args:
+        mapping: A dictionary mapping input glyph names to output glyph names.
+
+    Returns:
+        An ``otTables.SingleSubst`` object, or ``None`` if the mapping dictionary
+        is empty.
+    """
+    if not mapping:
+        return None
+    self = ot.SingleSubst()
+    self.mapping = dict(mapping)
+    return self
+
+
+def buildMultipleSubstSubtable(mapping):
+    """Builds a multiple substitution (GSUB2) subtable.
+
+    Note that if you are implementing a layout compiler, you may find it more
+    flexible to use
+    :py:class:`fontTools.otlLib.lookupBuilders.MultipleSubstBuilder` instead.
+
+    Example::
+
+        # sub uni06C0 by uni06D5.fina hamza.above
+        # sub uni06C2 by uni06C1.fina hamza.above;
+
+        subtable = buildMultipleSubstSubtable({
+            "uni06C0": [ "uni06D5.fina", "hamza.above"],
+            "uni06C2": [ "uni06D1.fina", "hamza.above"]
+        })
+
+    Args:
+        mapping: A dictionary mapping input glyph names to a list of output
+            glyph names.
+
+    Returns:
+        An ``otTables.MultipleSubst`` object or ``None`` if the mapping dictionary
+        is empty.
+    """
+    if not mapping:
+        return None
+    self = ot.MultipleSubst()
+    self.mapping = dict(mapping)
+    return self
+
+
+def buildAlternateSubstSubtable(mapping):
+    """Builds an alternate substitution (GSUB3) subtable.
+
+    Note that if you are implementing a layout compiler, you may find it more
+    flexible to use
+    :py:class:`fontTools.otlLib.lookupBuilders.AlternateSubstBuilder` instead.
+
+    Args:
+        mapping: A dictionary mapping input glyph names to a list of output
+            glyph names.
+
+    Returns:
+        An ``otTables.AlternateSubst`` object or ``None`` if the mapping dictionary
+        is empty.
+    """
+    if not mapping:
+        return None
+    self = ot.AlternateSubst()
+    self.alternates = dict(mapping)
+    return self
+
+
+def buildLigatureSubstSubtable(mapping):
+    """Builds a ligature substitution (GSUB4) subtable.
+
+    Note that if you are implementing a layout compiler, you may find it more
+    flexible to use
+    :py:class:`fontTools.otlLib.lookupBuilders.LigatureSubstBuilder` instead.
+
+    Example::
+
+        # sub f f i by f_f_i;
+        # sub f i by f_i;
+
+        subtable = buildLigatureSubstSubtable({
+            ("f", "f", "i"): "f_f_i",
+            ("f", "i"): "f_i",
+        })
+
+    Args:
+        mapping: A dictionary mapping tuples of glyph names to output
+            glyph names.
+
+    Returns:
+        An ``otTables.LigatureSubst`` object or ``None`` if the mapping dictionary
+        is empty.
+    """
+
+    if not mapping:
+        return None
+    self = ot.LigatureSubst()
+    # The following single line can replace the rest of this function
+    # with fontTools >= 3.1:
+    # self.ligatures = dict(mapping)
+    self.ligatures = {}
+    for components in sorted(mapping.keys(), key=self._getLigatureSortKey):
+        ligature = ot.Ligature()
+        ligature.Component = components[1:]
+        ligature.CompCount = len(ligature.Component) + 1
+        ligature.LigGlyph = mapping[components]
+        firstGlyph = components[0]
+        self.ligatures.setdefault(firstGlyph, []).append(ligature)
+    return self
+
+
+# GPOS
+
+
+def buildAnchor(x, y, point=None, deviceX=None, deviceY=None):
+    """Builds an Anchor table.
+
+    This determines the appropriate anchor format based on the passed parameters.
+
+    Args:
+        x (int): X coordinate.
+        y (int): Y coordinate.
+        point (int): Index of glyph contour point, if provided.
+        deviceX (``otTables.Device``): X coordinate device table, if provided.
+        deviceY (``otTables.Device``): Y coordinate device table, if provided.
+
+    Returns:
+        An ``otTables.Anchor`` object.
+    """
+    self = ot.Anchor()
+    self.XCoordinate, self.YCoordinate = x, y
+    self.Format = 1
+    if point is not None:
+        self.AnchorPoint = point
+        self.Format = 2
+    if deviceX is not None or deviceY is not None:
+        assert (
+            self.Format == 1
+        ), "Either point, or both of deviceX/deviceY, must be None."
+        self.XDeviceTable = deviceX
+        self.YDeviceTable = deviceY
+        self.Format = 3
+    return self
+
+
+def buildBaseArray(bases, numMarkClasses, glyphMap):
+    """Builds a base array record.
+
+    As part of building mark-to-base positioning rules, you will need to define
+    a ``BaseArray`` record, which "defines for each base glyph an array of
+    anchors, one for each mark class." This function builds the base array
+    subtable.
+
+    Example::
+
+        bases = {"a": {0: a3, 1: a5}, "b": {0: a4, 1: a5}}
+        basearray = buildBaseArray(bases, 2, font.getReverseGlyphMap())
+
+    Args:
+        bases (dict): A dictionary mapping anchors to glyphs; the keys being
+            glyph names, and the values being dictionaries mapping mark class ID
+            to the appropriate ``otTables.Anchor`` object used for attaching marks
+            of that class.
+        numMarkClasses (int): The total number of mark classes for which anchors
+            are defined.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns:
+        An ``otTables.BaseArray`` object.
+    """
+    self = ot.BaseArray()
+    self.BaseRecord = []
+    for base in sorted(bases, key=glyphMap.__getitem__):
+        b = bases[base]
+        anchors = [b.get(markClass) for markClass in range(numMarkClasses)]
+        self.BaseRecord.append(buildBaseRecord(anchors))
+    self.BaseCount = len(self.BaseRecord)
+    return self
+
+
+def buildBaseRecord(anchors):
+    # [otTables.Anchor, otTables.Anchor, ...] --> otTables.BaseRecord
+    self = ot.BaseRecord()
+    self.BaseAnchor = anchors
+    return self
+
+
+def buildComponentRecord(anchors):
+    """Builds a component record.
+
+    As part of building mark-to-ligature positioning rules, you will need to
+    define ``ComponentRecord`` objects, which contain "an array of offsets...
+    to the Anchor tables that define all the attachment points used to attach
+    marks to the component." This function builds the component record.
+
+    Args:
+        anchors: A list of ``otTables.Anchor`` objects or ``None``.
+
+    Returns:
+        A ``otTables.ComponentRecord`` object or ``None`` if no anchors are
+        supplied.
+    """
+    if not anchors:
+        return None
+    self = ot.ComponentRecord()
+    self.LigatureAnchor = anchors
+    return self
+
+
+def buildCursivePosSubtable(attach, glyphMap):
+    """Builds a cursive positioning (GPOS3) subtable.
+
+    Cursive positioning lookups are made up of a coverage table of glyphs,
+    and a set of ``EntryExitRecord`` records containing the anchors for
+    each glyph. This function builds the cursive positioning subtable.
+
+    Example::
+
+        subtable = buildCursivePosSubtable({
+            "AlifIni": (None, buildAnchor(0, 50)),
+            "BehMed": (buildAnchor(500,250), buildAnchor(0,50)),
+            # ...
+        }, font.getReverseGlyphMap())
+
+    Args:
+        attach (dict): A mapping between glyph names and a tuple of two
+            ``otTables.Anchor`` objects representing entry and exit anchors.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns:
+        An ``otTables.CursivePos`` object, or ``None`` if the attachment
+        dictionary was empty.
+    """
+    if not attach:
+        return None
+    self = ot.CursivePos()
+    self.Format = 1
+    self.Coverage = buildCoverage(attach.keys(), glyphMap)
+    self.EntryExitRecord = []
+    for glyph in self.Coverage.glyphs:
+        entryAnchor, exitAnchor = attach[glyph]
+        rec = ot.EntryExitRecord()
+        rec.EntryAnchor = entryAnchor
+        rec.ExitAnchor = exitAnchor
+        self.EntryExitRecord.append(rec)
+    self.EntryExitCount = len(self.EntryExitRecord)
+    return self
+
+
+def buildDevice(deltas):
+    """Builds a Device record as part of a ValueRecord or Anchor.
+
+    Device tables specify size-specific adjustments to value records
+    and anchors to reflect changes based on the resolution of the output.
+    For example, one could specify that an anchor's Y position should be
+    increased by 1 pixel when displayed at 8 pixels per em. This routine
+    builds device records.
+
+    Args:
+        deltas: A dictionary mapping pixels-per-em sizes to the delta
+            adjustment in pixels when the font is displayed at that size.
+
+    Returns:
+        An ``otTables.Device`` object if any deltas were supplied, or
+        ``None`` otherwise.
+    """
+    if not deltas:
+        return None
+    self = ot.Device()
+    keys = deltas.keys()
+    self.StartSize = startSize = min(keys)
+    self.EndSize = endSize = max(keys)
+    assert 0 <= startSize <= endSize
+    self.DeltaValue = deltaValues = [
+        deltas.get(size, 0) for size in range(startSize, endSize + 1)
+    ]
+    maxDelta = max(deltaValues)
+    minDelta = min(deltaValues)
+    assert minDelta > -129 and maxDelta < 128
+    if minDelta > -3 and maxDelta < 2:
+        self.DeltaFormat = 1
+    elif minDelta > -9 and maxDelta < 8:
+        self.DeltaFormat = 2
+    else:
+        self.DeltaFormat = 3
+    return self
+
+
+def buildLigatureArray(ligs, numMarkClasses, glyphMap):
+    """Builds a LigatureArray subtable.
+
+    As part of building a mark-to-ligature lookup, you will need to define
+    the set of anchors (for each mark class) on each component of the ligature
+    where marks can be attached. For example, for an Arabic divine name ligature
+    (lam lam heh), you may want to specify mark attachment positioning for
+    superior marks (fatha, etc.) and inferior marks (kasra, etc.) on each glyph
+    of the ligature. This routine builds the ligature array record.
+
+    Example::
+
+        buildLigatureArray({
+            "lam-lam-heh": [
+                { 0: superiorAnchor1, 1: inferiorAnchor1 }, # attach points for lam1
+                { 0: superiorAnchor2, 1: inferiorAnchor2 }, # attach points for lam2
+                { 0: superiorAnchor3, 1: inferiorAnchor3 }, # attach points for heh
+            ]
+        }, 2, font.getReverseGlyphMap())
+
+    Args:
+        ligs (dict): A mapping of ligature names to an array of dictionaries:
+            for each component glyph in the ligature, an dictionary mapping
+            mark class IDs to anchors.
+        numMarkClasses (int): The number of mark classes.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns:
+        An ``otTables.LigatureArray`` object if deltas were supplied.
+    """
+    self = ot.LigatureArray()
+    self.LigatureAttach = []
+    for lig in sorted(ligs, key=glyphMap.__getitem__):
+        anchors = []
+        for component in ligs[lig]:
+            anchors.append([component.get(mc) for mc in range(numMarkClasses)])
+        self.LigatureAttach.append(buildLigatureAttach(anchors))
+    self.LigatureCount = len(self.LigatureAttach)
+    return self
+
+
+def buildLigatureAttach(components):
+    # [[Anchor, Anchor], [Anchor, Anchor, Anchor]] --> LigatureAttach
+    self = ot.LigatureAttach()
+    self.ComponentRecord = [buildComponentRecord(c) for c in components]
+    self.ComponentCount = len(self.ComponentRecord)
+    return self
+
+
+def buildMarkArray(marks, glyphMap):
+    """Builds a mark array subtable.
+
+    As part of building mark-to-* positioning rules, you will need to define
+    a MarkArray subtable, which "defines the class and the anchor point
+    for a mark glyph." This function builds the mark array subtable.
+
+    Example::
+
+        mark = {
+            "acute": (0, buildAnchor(300,712)),
+            # ...
+        }
+        markarray = buildMarkArray(marks, font.getReverseGlyphMap())
+
+    Args:
+        marks (dict): A dictionary mapping anchors to glyphs; the keys being
+            glyph names, and the values being a tuple of mark class number and
+            an ``otTables.Anchor`` object representing the mark's attachment
+            point.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns:
+        An ``otTables.MarkArray`` object.
+    """
+    self = ot.MarkArray()
+    self.MarkRecord = []
+    for mark in sorted(marks.keys(), key=glyphMap.__getitem__):
+        markClass, anchor = marks[mark]
+        markrec = buildMarkRecord(markClass, anchor)
+        self.MarkRecord.append(markrec)
+    self.MarkCount = len(self.MarkRecord)
+    return self
+
+
+@deprecateFunction(
+    "use buildMarkBasePosSubtable() instead", category=DeprecationWarning
+)
+def buildMarkBasePos(marks, bases, glyphMap):
+    """Build a list of MarkBasePos (GPOS4) subtables.
+
+    .. deprecated:: 4.58.0
+           Use :func:`buildMarkBasePosSubtable` instead.
+    """
+    return [buildMarkBasePosSubtable(marks, bases, glyphMap)]
+
+
+def buildMarkBasePosSubtable(marks, bases, glyphMap):
+    """Build a single MarkBasePos (GPOS4) subtable.
+
+    This builds a mark-to-base lookup subtable containing all of the referenced
+    marks and bases.
+
+    Example::
+
+        # a1, a2, a3, a4, a5 = buildAnchor(500, 100), ...
+
+        marks = {"acute": (0, a1), "grave": (0, a1), "cedilla": (1, a2)}
+        bases = {"a": {0: a3, 1: a5}, "b": {0: a4, 1: a5}}
+        markbaseposes = [buildMarkBasePosSubtable(marks, bases, font.getReverseGlyphMap())]
+
+    Args:
+        marks (dict): A dictionary mapping anchors to glyphs; the keys being
+            glyph names, and the values being a tuple of mark class number and
+            an ``otTables.Anchor`` object representing the mark's attachment
+            point. (See :func:`buildMarkArray`.)
+        bases (dict): A dictionary mapping anchors to glyphs; the keys being
+            glyph names, and the values being dictionaries mapping mark class ID
+            to the appropriate ``otTables.Anchor`` object used for attaching marks
+            of that class. (See :func:`buildBaseArray`.)
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns:
+        A ``otTables.MarkBasePos`` object.
+    """
+    self = ot.MarkBasePos()
+    self.Format = 1
+    self.MarkCoverage = buildCoverage(marks, glyphMap)
+    self.MarkArray = buildMarkArray(marks, glyphMap)
+    self.ClassCount = max([mc for mc, _ in marks.values()]) + 1
+    self.BaseCoverage = buildCoverage(bases, glyphMap)
+    self.BaseArray = buildBaseArray(bases, self.ClassCount, glyphMap)
+    return self
+
+
+@deprecateFunction("use buildMarkLigPosSubtable() instead", category=DeprecationWarning)
+def buildMarkLigPos(marks, ligs, glyphMap):
+    """Build a list of MarkLigPos (GPOS5) subtables.
+
+    .. deprecated:: 4.58.0
+       Use :func:`buildMarkLigPosSubtable` instead.
+    """
+    return [buildMarkLigPosSubtable(marks, ligs, glyphMap)]
+
+
+def buildMarkLigPosSubtable(marks, ligs, glyphMap):
+    """Build a single MarkLigPos (GPOS5) subtable.
+
+    This builds a mark-to-base lookup subtable containing all of the referenced
+    marks and bases.
+
+    Note that if you are implementing a layout compiler, you may find it more
+    flexible to use
+    :py:class:`fontTools.otlLib.lookupBuilders.MarkLigPosBuilder` instead.
+
+    Example::
+
+        # a1, a2, a3, a4, a5 = buildAnchor(500, 100), ...
+        marks = {
+            "acute": (0, a1),
+            "grave": (0, a1),
+            "cedilla": (1, a2)
+        }
+        ligs = {
+            "f_i": [
+                { 0: a3, 1: a5 }, # f
+                { 0: a4, 1: a5 }  # i
+                ],
+        #   "c_t": [{...}, {...}]
+        }
+        markligpose = buildMarkLigPosSubtable(marks, ligs,
+            font.getReverseGlyphMap())
+
+    Args:
+        marks (dict): A dictionary mapping anchors to glyphs; the keys being
+            glyph names, and the values being a tuple of mark class number and
+            an ``otTables.Anchor`` object representing the mark's attachment
+            point. (See :func:`buildMarkArray`.)
+        ligs (dict): A mapping of ligature names to an array of dictionaries:
+            for each component glyph in the ligature, an dictionary mapping
+            mark class IDs to anchors. (See :func:`buildLigatureArray`.)
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns:
+        A ``otTables.MarkLigPos`` object.
+    """
+    self = ot.MarkLigPos()
+    self.Format = 1
+    self.MarkCoverage = buildCoverage(marks, glyphMap)
+    self.MarkArray = buildMarkArray(marks, glyphMap)
+    self.ClassCount = max([mc for mc, _ in marks.values()]) + 1
+    self.LigatureCoverage = buildCoverage(ligs, glyphMap)
+    self.LigatureArray = buildLigatureArray(ligs, self.ClassCount, glyphMap)
+    return self
+
+
+def buildMarkRecord(classID, anchor):
+    assert isinstance(classID, int)
+    assert isinstance(anchor, ot.Anchor)
+    self = ot.MarkRecord()
+    self.Class = classID
+    self.MarkAnchor = anchor
+    return self
+
+
+def buildMark2Record(anchors):
+    # [otTables.Anchor, otTables.Anchor, ...] --> otTables.Mark2Record
+    self = ot.Mark2Record()
+    self.Mark2Anchor = anchors
+    return self
+
+
+def _getValueFormat(f, values, i):
+    # Helper for buildPairPos{Glyphs|Classes}Subtable.
+    if f is not None:
+        return f
+    mask = 0
+    for value in values:
+        if value is not None and value[i] is not None:
+            mask |= value[i].getFormat()
+    return mask
+
+
+def buildPairPosClassesSubtable(pairs, glyphMap, valueFormat1=None, valueFormat2=None):
+    """Builds a class pair adjustment (GPOS2 format 2) subtable.
+
+    Kerning tables are generally expressed as pair positioning tables using
+    class-based pair adjustments. This routine builds format 2 PairPos
+    subtables.
+
+    Note that if you are implementing a layout compiler, you may find it more
+    flexible to use
+    :py:class:`fontTools.otlLib.lookupBuilders.ClassPairPosSubtableBuilder`
+    instead, as this takes care of ensuring that the supplied pairs can be
+    formed into non-overlapping classes and emitting individual subtables
+    whenever the non-overlapping requirement means that a new subtable is
+    required.
+
+    Example::
+
+        pairs = {}
+
+        pairs[(
+            [ "K", "X" ],
+            [ "W", "V" ]
+        )] = ( buildValue(xAdvance=+5), buildValue() )
+        # pairs[(... , ...)] = (..., ...)
+
+        pairpos = buildPairPosClassesSubtable(pairs, font.getReverseGlyphMap())
+
+    Args:
+        pairs (dict): Pair positioning data; the keys being a two-element
+            tuple of lists of glyphnames, and the values being a two-element
+            tuple of ``otTables.ValueRecord`` objects.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+        valueFormat1: Force the "left" value records to the given format.
+        valueFormat2: Force the "right" value records to the given format.
+
+    Returns:
+        A ``otTables.PairPos`` object.
+    """
+    coverage = set()
+    classDef1 = ClassDefBuilder(useClass0=True)
+    classDef2 = ClassDefBuilder(useClass0=False)
+    for gc1, gc2 in sorted(pairs):
+        coverage.update(gc1)
+        classDef1.add(gc1)
+        classDef2.add(gc2)
+    self = ot.PairPos()
+    self.Format = 2
+    valueFormat1 = self.ValueFormat1 = _getValueFormat(valueFormat1, pairs.values(), 0)
+    valueFormat2 = self.ValueFormat2 = _getValueFormat(valueFormat2, pairs.values(), 1)
+    self.Coverage = buildCoverage(coverage, glyphMap)
+    self.ClassDef1 = classDef1.build()
+    self.ClassDef2 = classDef2.build()
+    classes1 = classDef1.classes()
+    classes2 = classDef2.classes()
+    self.Class1Record = []
+    for c1 in classes1:
+        rec1 = ot.Class1Record()
+        rec1.Class2Record = []
+        self.Class1Record.append(rec1)
+        for c2 in classes2:
+            rec2 = ot.Class2Record()
+            val1, val2 = pairs.get((c1, c2), (None, None))
+            rec2.Value1 = (
+                ValueRecord(src=val1, valueFormat=valueFormat1)
+                if valueFormat1
+                else None
+            )
+            rec2.Value2 = (
+                ValueRecord(src=val2, valueFormat=valueFormat2)
+                if valueFormat2
+                else None
+            )
+            rec1.Class2Record.append(rec2)
+    self.Class1Count = len(self.Class1Record)
+    self.Class2Count = len(classes2)
+    return self
+
+
+def buildPairPosGlyphs(pairs, glyphMap):
+    """Builds a list of glyph-based pair adjustment (GPOS2 format 1) subtables.
+
+    This organises a list of pair positioning adjustments into subtables based
+    on common value record formats.
+
+    Note that if you are implementing a layout compiler, you may find it more
+    flexible to use
+    :py:class:`fontTools.otlLib.lookupBuilders.PairPosBuilder`
+    instead.
+
+    Example::
+
+        pairs = {
+            ("K", "W"): ( buildValue(xAdvance=+5), buildValue() ),
+            ("K", "V"): ( buildValue(xAdvance=+5), buildValue() ),
+            # ...
+        }
+
+        subtables = buildPairPosGlyphs(pairs, font.getReverseGlyphMap())
+
+    Args:
+        pairs (dict): Pair positioning data; the keys being a two-element
+            tuple of glyphnames, and the values being a two-element
+            tuple of ``otTables.ValueRecord`` objects.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns:
+        A list of ``otTables.PairPos`` objects.
+    """
+
+    p = {}  # (formatA, formatB) --> {(glyphA, glyphB): (valA, valB)}
+    for (glyphA, glyphB), (valA, valB) in pairs.items():
+        formatA = valA.getFormat() if valA is not None else 0
+        formatB = valB.getFormat() if valB is not None else 0
+        pos = p.setdefault((formatA, formatB), {})
+        pos[(glyphA, glyphB)] = (valA, valB)
+    return [
+        buildPairPosGlyphsSubtable(pos, glyphMap, formatA, formatB)
+        for ((formatA, formatB), pos) in sorted(p.items())
+    ]
+
+
+def buildPairPosGlyphsSubtable(pairs, glyphMap, valueFormat1=None, valueFormat2=None):
+    """Builds a single glyph-based pair adjustment (GPOS2 format 1) subtable.
+
+    This builds a PairPos subtable from a dictionary of glyph pairs and
+    their positioning adjustments. See also :func:`buildPairPosGlyphs`.
+
+    Note that if you are implementing a layout compiler, you may find it more
+    flexible to use
+    :py:class:`fontTools.otlLib.lookupBuilders.PairPosBuilder` instead.
+
+    Example::
+
+        pairs = {
+            ("K", "W"): ( buildValue(xAdvance=+5), buildValue() ),
+            ("K", "V"): ( buildValue(xAdvance=+5), buildValue() ),
+            # ...
+        }
+
+        pairpos = buildPairPosGlyphsSubtable(pairs, font.getReverseGlyphMap())
+
+    Args:
+        pairs (dict): Pair positioning data; the keys being a two-element
+            tuple of glyphnames, and the values being a two-element
+            tuple of ``otTables.ValueRecord`` objects.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+        valueFormat1: Force the "left" value records to the given format.
+        valueFormat2: Force the "right" value records to the given format.
+
+    Returns:
+        A ``otTables.PairPos`` object.
+    """
+    self = ot.PairPos()
+    self.Format = 1
+    valueFormat1 = self.ValueFormat1 = _getValueFormat(valueFormat1, pairs.values(), 0)
+    valueFormat2 = self.ValueFormat2 = _getValueFormat(valueFormat2, pairs.values(), 1)
+    p = {}
+    for (glyphA, glyphB), (valA, valB) in pairs.items():
+        p.setdefault(glyphA, []).append((glyphB, valA, valB))
+    self.Coverage = buildCoverage({g for g, _ in pairs.keys()}, glyphMap)
+    self.PairSet = []
+    for glyph in self.Coverage.glyphs:
+        ps = ot.PairSet()
+        ps.PairValueRecord = []
+        self.PairSet.append(ps)
+        for glyph2, val1, val2 in sorted(p[glyph], key=lambda x: glyphMap[x[0]]):
+            pvr = ot.PairValueRecord()
+            pvr.SecondGlyph = glyph2
+            pvr.Value1 = (
+                ValueRecord(src=val1, valueFormat=valueFormat1)
+                if valueFormat1
+                else None
+            )
+            pvr.Value2 = (
+                ValueRecord(src=val2, valueFormat=valueFormat2)
+                if valueFormat2
+                else None
+            )
+            ps.PairValueRecord.append(pvr)
+        ps.PairValueCount = len(ps.PairValueRecord)
+    self.PairSetCount = len(self.PairSet)
+    return self
+
+
+def buildSinglePos(mapping, glyphMap):
+    """Builds a list of single adjustment (GPOS1) subtables.
+
+    This builds a list of SinglePos subtables from a dictionary of glyph
+    names and their positioning adjustments. The format of the subtables are
+    determined to optimize the size of the resulting subtables.
+    See also :func:`buildSinglePosSubtable`.
+
+    Note that if you are implementing a layout compiler, you may find it more
+    flexible to use
+    :py:class:`fontTools.otlLib.lookupBuilders.SinglePosBuilder` instead.
+
+    Example::
+
+        mapping = {
+            "V": buildValue({ "xAdvance" : +5 }),
+            # ...
+        }
+
+        subtables = buildSinglePos(pairs, font.getReverseGlyphMap())
+
+    Args:
+        mapping (dict): A mapping between glyphnames and
+            ``otTables.ValueRecord`` objects.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns:
+        A list of ``otTables.SinglePos`` objects.
+    """
+    result, handled = [], set()
+    # In SinglePos format 1, the covered glyphs all share the same ValueRecord.
+    # In format 2, each glyph has its own ValueRecord, but these records
+    # all have the same properties (eg., all have an X but no Y placement).
+    coverages, masks, values = {}, {}, {}
+    for glyph, value in mapping.items():
+        key = _getSinglePosValueKey(value)
+        coverages.setdefault(key, []).append(glyph)
+        masks.setdefault(key[0], []).append(key)
+        values[key] = value
+
+    # If a ValueRecord is shared between multiple glyphs, we generate
+    # a SinglePos format 1 subtable; that is the most compact form.
+    for key, glyphs in coverages.items():
+        # 5 ushorts is the length of introducing another sublookup
+        if len(glyphs) * _getSinglePosValueSize(key) > 5:
+            format1Mapping = {g: values[key] for g in glyphs}
+            result.append(buildSinglePosSubtable(format1Mapping, glyphMap))
+            handled.add(key)
+
+    # In the remaining ValueRecords, look for those whose valueFormat
+    # (the set of used properties) is shared between multiple records.
+    # These will get encoded in format 2.
+    for valueFormat, keys in masks.items():
+        f2 = [k for k in keys if k not in handled]
+        if len(f2) > 1:
+            format2Mapping = {}
+            for k in f2:
+                format2Mapping.update((g, values[k]) for g in coverages[k])
+            result.append(buildSinglePosSubtable(format2Mapping, glyphMap))
+            handled.update(f2)
+
+    # The remaining ValueRecords are only used by a few glyphs, normally
+    # one. We encode these in format 1 again.
+    for key, glyphs in coverages.items():
+        if key not in handled:
+            for g in glyphs:
+                st = buildSinglePosSubtable({g: values[key]}, glyphMap)
+            result.append(st)
+
+    # When the OpenType layout engine traverses the subtables, it will
+    # stop after the first matching subtable.  Therefore, we sort the
+    # resulting subtables by decreasing coverage size; this increases
+    # the chance that the layout engine can do an early exit. (Of course,
+    # this would only be true if all glyphs were equally frequent, which
+    # is not really the case; but we do not know their distribution).
+    # If two subtables cover the same number of glyphs, we sort them
+    # by glyph ID so that our output is deterministic.
+    result.sort(key=lambda t: _getSinglePosTableKey(t, glyphMap))
+    return result
+
+
+def buildSinglePosSubtable(values, glyphMap):
+    """Builds a single adjustment (GPOS1) subtable.
+
+    This builds a list of SinglePos subtables from a dictionary of glyph
+    names and their positioning adjustments. The format of the subtable is
+    determined to optimize the size of the output.
+    See also :func:`buildSinglePos`.
+
+    Note that if you are implementing a layout compiler, you may find it more
+    flexible to use
+    :py:class:`fontTools.otlLib.lookupBuilders.SinglePosBuilder` instead.
+
+    Example::
+
+        mapping = {
+            "V": buildValue({ "xAdvance" : +5 }),
+            # ...
+        }
+
+        subtable = buildSinglePos(pairs, font.getReverseGlyphMap())
+
+    Args:
+        mapping (dict): A mapping between glyphnames and
+            ``otTables.ValueRecord`` objects.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns:
+        A ``otTables.SinglePos`` object.
+    """
+    self = ot.SinglePos()
+    self.Coverage = buildCoverage(values.keys(), glyphMap)
+    valueFormat = self.ValueFormat = reduce(
+        int.__or__, [v.getFormat() for v in values.values()], 0
+    )
+    valueRecords = [
+        ValueRecord(src=values[g], valueFormat=valueFormat)
+        for g in self.Coverage.glyphs
+    ]
+    if all(v == valueRecords[0] for v in valueRecords):
+        self.Format = 1
+        if self.ValueFormat != 0:
+            self.Value = valueRecords[0]
+        else:
+            self.Value = None
+    else:
+        self.Format = 2
+        self.Value = valueRecords
+        self.ValueCount = len(self.Value)
+    return self
+
+
+def _getSinglePosTableKey(subtable, glyphMap):
+    assert isinstance(subtable, ot.SinglePos), subtable
+    glyphs = subtable.Coverage.glyphs
+    return (-len(glyphs), glyphMap[glyphs[0]])
+
+
+def _getSinglePosValueKey(valueRecord):
+    # otBase.ValueRecord --> (2, ("YPlacement": 12))
+    assert isinstance(valueRecord, ValueRecord), valueRecord
+    valueFormat, result = 0, []
+    for name, value in valueRecord.__dict__.items():
+        if isinstance(value, ot.Device):
+            result.append((name, _makeDeviceTuple(value)))
+        else:
+            result.append((name, value))
+        valueFormat |= valueRecordFormatDict[name][0]
+    result.sort()
+    result.insert(0, valueFormat)
+    return tuple(result)
+
+
+_DeviceTuple = namedtuple("_DeviceTuple", "DeltaFormat StartSize EndSize DeltaValue")
+
+
+def _makeDeviceTuple(device):
+    # otTables.Device --> tuple, for making device tables unique
+    return _DeviceTuple(
+        device.DeltaFormat,
+        device.StartSize,
+        device.EndSize,
+        () if device.DeltaFormat & 0x8000 else tuple(device.DeltaValue),
+    )
+
+
+def _getSinglePosValueSize(valueKey):
+    # Returns how many ushorts this valueKey (short form of ValueRecord) takes up
+    count = 0
+    for _, v in valueKey[1:]:
+        if isinstance(v, _DeviceTuple):
+            count += len(v.DeltaValue) + 3
+        else:
+            count += 1
+    return count
+
+
+def buildValue(value):
+    """Builds a positioning value record.
+
+    Value records are used to specify coordinates and adjustments for
+    positioning and attaching glyphs. Many of the positioning functions
+    in this library take ``otTables.ValueRecord`` objects as arguments.
+    This function builds value records from dictionaries.
+
+    Args:
+        value (dict): A dictionary with zero or more of the following keys:
+            - ``xPlacement``
+            - ``yPlacement``
+            - ``xAdvance``
+            - ``yAdvance``
+            - ``xPlaDevice``
+            - ``yPlaDevice``
+            - ``xAdvDevice``
+            - ``yAdvDevice``
+
+    Returns:
+        An ``otTables.ValueRecord`` object.
+    """
+    self = ValueRecord()
+    for k, v in value.items():
+        setattr(self, k, v)
+    return self
+
+
+# GDEF
+
+
+def buildAttachList(attachPoints, glyphMap):
+    """Builds an AttachList subtable.
+
+    A GDEF table may contain an Attachment Point List table (AttachList)
+    which stores the contour indices of attachment points for glyphs with
+    attachment points. This routine builds AttachList subtables.
+
+    Args:
+        attachPoints (dict): A mapping between glyph names and a list of
+            contour indices.
+
+    Returns:
+        An ``otTables.AttachList`` object if attachment points are supplied,
+            or ``None`` otherwise.
+    """
+    if not attachPoints:
+        return None
+    self = ot.AttachList()
+    self.Coverage = buildCoverage(attachPoints.keys(), glyphMap)
+    self.AttachPoint = [buildAttachPoint(attachPoints[g]) for g in self.Coverage.glyphs]
+    self.GlyphCount = len(self.AttachPoint)
+    return self
+
+
+def buildAttachPoint(points):
+    # [4, 23, 41] --> otTables.AttachPoint
+    # Only used by above.
+    if not points:
+        return None
+    self = ot.AttachPoint()
+    self.PointIndex = sorted(set(points))
+    self.PointCount = len(self.PointIndex)
+    return self
+
+
+def buildCaretValueForCoord(coord):
+    # 500 --> otTables.CaretValue, format 1
+    # (500, DeviceTable) --> otTables.CaretValue, format 3
+    self = ot.CaretValue()
+    if isinstance(coord, tuple):
+        self.Format = 3
+        self.Coordinate, self.DeviceTable = coord
+    else:
+        self.Format = 1
+        self.Coordinate = coord
+    return self
+
+
+def buildCaretValueForPoint(point):
+    # 4 --> otTables.CaretValue, format 2
+    self = ot.CaretValue()
+    self.Format = 2
+    self.CaretValuePoint = point
+    return self
+
+
+def buildLigCaretList(coords, points, glyphMap):
+    """Builds a ligature caret list table.
+
+    Ligatures appear as a single glyph representing multiple characters; however
+    when, for example, editing text containing a ``f_i`` ligature, the user may
+    want to place the cursor between the ``f`` and the ``i``. The ligature caret
+    list in the GDEF table specifies the position to display the "caret" (the
+    character insertion indicator, typically a flashing vertical bar) "inside"
+    the ligature to represent an insertion point. The insertion positions may
+    be specified either by coordinate or by contour point.
+
+    Example::
+
+        coords = {
+            "f_f_i": [300, 600] # f|fi cursor at 300 units, ff|i cursor at 600.
+        }
+        points = {
+            "c_t": [28] # c|t cursor appears at coordinate of contour point 28.
+        }
+        ligcaretlist = buildLigCaretList(coords, points, font.getReverseGlyphMap())
+
+    Args:
+        coords: A mapping between glyph names and a list of coordinates for
+            the insertion point of each ligature component after the first one.
+        points: A mapping between glyph names and a list of contour points for
+            the insertion point of each ligature component after the first one.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns:
+        A ``otTables.LigCaretList`` object if any carets are present, or
+            ``None`` otherwise."""
+    glyphs = set(coords.keys()) if coords else set()
+    if points:
+        glyphs.update(points.keys())
+    carets = {g: buildLigGlyph(coords.get(g), points.get(g)) for g in glyphs}
+    carets = {g: c for g, c in carets.items() if c is not None}
+    if not carets:
+        return None
+    self = ot.LigCaretList()
+    self.Coverage = buildCoverage(carets.keys(), glyphMap)
+    self.LigGlyph = [carets[g] for g in self.Coverage.glyphs]
+    self.LigGlyphCount = len(self.LigGlyph)
+    return self
+
+
+def buildLigGlyph(coords, points):
+    # ([500], [4]) --> otTables.LigGlyph; None for empty coords/points
+    carets = []
+    if coords:
+        coords = sorted(coords, key=lambda c: c[0] if isinstance(c, tuple) else c)
+        carets.extend([buildCaretValueForCoord(c) for c in coords])
+    if points:
+        carets.extend([buildCaretValueForPoint(p) for p in sorted(points)])
+    if not carets:
+        return None
+    self = ot.LigGlyph()
+    self.CaretValue = carets
+    self.CaretCount = len(self.CaretValue)
+    return self
+
+
+def buildMarkGlyphSetsDef(markSets, glyphMap):
+    """Builds a mark glyph sets definition table.
+
+    OpenType Layout lookups may choose to use mark filtering sets to consider
+    or ignore particular combinations of marks. These sets are specified by
+    setting a flag on the lookup, but the mark filtering sets are defined in
+    the ``GDEF`` table. This routine builds the subtable containing the mark
+    glyph set definitions.
+
+    Example::
+
+        set0 = set("acute", "grave")
+        set1 = set("caron", "grave")
+
+        markglyphsets = buildMarkGlyphSetsDef([set0, set1], font.getReverseGlyphMap())
+
+    Args:
+
+        markSets: A list of sets of glyphnames.
+        glyphMap: a glyph name to ID map, typically returned from
+            ``font.getReverseGlyphMap()``.
+
+    Returns
+        An ``otTables.MarkGlyphSetsDef`` object.
+    """
+    if not markSets:
+        return None
+    self = ot.MarkGlyphSetsDef()
+    self.MarkSetTableFormat = 1
+    self.Coverage = [buildCoverage(m, glyphMap) for m in markSets]
+    self.MarkSetCount = len(self.Coverage)
+    return self
+
+
+class ClassDefBuilder(object):
+    """Helper for building ClassDef tables."""
+
+    def __init__(self, useClass0):
+        self.classes_ = set()
+        self.glyphs_ = {}
+        self.useClass0_ = useClass0
+
+    def canAdd(self, glyphs):
+        if isinstance(glyphs, (set, frozenset)):
+            glyphs = sorted(glyphs)
+        glyphs = tuple(glyphs)
+        if glyphs in self.classes_:
+            return True
+        for glyph in glyphs:
+            if glyph in self.glyphs_:
+                return False
+        return True
+
+    def add(self, glyphs):
+        if isinstance(glyphs, (set, frozenset)):
+            glyphs = sorted(glyphs)
+        glyphs = tuple(glyphs)
+        if glyphs in self.classes_:
+            return
+        self.classes_.add(glyphs)
+        for glyph in glyphs:
+            if glyph in self.glyphs_:
+                raise OpenTypeLibError(
+                    f"Glyph {glyph} is already present in class.", None
+                )
+            self.glyphs_[glyph] = glyphs
+
+    def classes(self):
+        # In ClassDef1 tables, class id #0 does not need to be encoded
+        # because zero is the default. Therefore, we use id #0 for the
+        # glyph class that has the largest number of members. However,
+        # in other tables than ClassDef1, 0 means "every other glyph"
+        # so we should not use that ID for any real glyph classes;
+        # we implement this by inserting an empty set at position 0.
+        #
+        # TODO: Instead of counting the number of glyphs in each class,
+        # we should determine the encoded size. If the glyphs in a large
+        # class form a contiguous range, the encoding is actually quite
+        # compact, whereas a non-contiguous set might need a lot of bytes
+        # in the output file. We don't get this right with the key below.
+        result = sorted(self.classes_, key=lambda s: (-len(s), s))
+        if not self.useClass0_:
+            result.insert(0, frozenset())
+        return result
+
+    def build(self):
+        glyphClasses = {}
+        for classID, glyphs in enumerate(self.classes()):
+            if classID == 0:
+                continue
+            for glyph in glyphs:
+                glyphClasses[glyph] = classID
+        classDef = ot.ClassDef()
+        classDef.classDefs = glyphClasses
+        return classDef
+
+
+AXIS_VALUE_NEGATIVE_INFINITY = fixedToFloat(-0x80000000, 16)
+AXIS_VALUE_POSITIVE_INFINITY = fixedToFloat(0x7FFFFFFF, 16)
+
+STATName = Union[int, str, Dict[str, str]]
+"""A raw name ID, English name, or multilingual name."""
+
+
+def buildStatTable(
+    ttFont: TTFont,
+    axes,
+    locations=None,
+    elidedFallbackName: Union[STATName, STATNameStatement] = 2,
+    windowsNames: bool = True,
+    macNames: bool = True,
+) -> None:
+    """Add a 'STAT' table to 'ttFont'.
+
+    'axes' is a list of dictionaries describing axes and their
+    values.
+
+    Example::
+
+        axes = [
+            dict(
+                tag="wght",
+                name="Weight",
+                ordering=0,  # optional
+                values=[
+                    dict(value=100, name='Thin'),
+                    dict(value=300, name='Light'),
+                    dict(value=400, name='Regular', flags=0x2),
+                    dict(value=900, name='Black'),
+                ],
+            )
+        ]
+
+    Each axis dict must have 'tag' and 'name' items. 'tag' maps
+    to the 'AxisTag' field. 'name' can be a name ID (int), a string,
+    or a dictionary containing multilingual names (see the
+    addMultilingualName() name table method), and will translate to
+    the AxisNameID field.
+
+    An axis dict may contain an 'ordering' item that maps to the
+    AxisOrdering field. If omitted, the order of the axes list is
+    used to calculate AxisOrdering fields.
+
+    The axis dict may contain a 'values' item, which is a list of
+    dictionaries describing AxisValue records belonging to this axis.
+
+    Each value dict must have a 'name' item, which can be a name ID
+    (int), a string, or a dictionary containing multilingual names,
+    like the axis name. It translates to the ValueNameID field.
+
+    Optionally the value dict can contain a 'flags' item. It maps to
+    the AxisValue Flags field, and will be 0 when omitted.
+
+    The format of the AxisValue is determined by the remaining contents
+    of the value dictionary:
+
+    If the value dict contains a 'value' item, an AxisValue record
+    Format 1 is created. If in addition to the 'value' item it contains
+    a 'linkedValue' item, an AxisValue record Format 3 is built.
+
+    If the value dict contains a 'nominalValue' item, an AxisValue
+    record Format 2 is built. Optionally it may contain 'rangeMinValue'
+    and 'rangeMaxValue' items. These map to -Infinity and +Infinity
+    respectively if omitted.
+
+    You cannot specify Format 4 AxisValue tables this way, as they are
+    not tied to a single axis, and specify a name for a location that
+    is defined by multiple axes values. Instead, you need to supply the
+    'locations' argument.
+
+    The optional 'locations' argument specifies AxisValue Format 4
+    tables. It should be a list of dicts, where each dict has a 'name'
+    item, which works just like the value dicts above, an optional
+    'flags' item (defaulting to 0x0), and a 'location' dict. A
+    location dict key is an axis tag, and the associated value is the
+    location on the specified axis. They map to the AxisIndex and Value
+    fields of the AxisValueRecord.
+
+    Example::
+
+        locations = [
+            dict(name='Regular ABCD', location=dict(wght=300, ABCD=100)),
+            dict(name='Bold ABCD XYZ', location=dict(wght=600, ABCD=200)),
+        ]
+
+    The optional 'elidedFallbackName' argument can be a name ID (int),
+    a string, a dictionary containing multilingual names, or a list of
+    STATNameStatements. It translates to the ElidedFallbackNameID field.
+
+    The 'ttFont' argument must be a TTFont instance that already has a
+    'name' table. If a 'STAT' table already exists, it will be
+    overwritten by the newly created one.
+    """
+    ttFont["STAT"] = ttLib.newTable("STAT")
+    statTable = ttFont["STAT"].table = ot.STAT()
+    statTable.ElidedFallbackNameID = _addName(
+        ttFont, elidedFallbackName, windows=windowsNames, mac=macNames
+    )
+
+    # 'locations' contains data for AxisValue Format 4
+    axisRecords, axisValues = _buildAxisRecords(
+        axes, ttFont, windowsNames=windowsNames, macNames=macNames
+    )
+    if not locations:
+        statTable.Version = 0x00010001
+    else:
+        # We'll be adding Format 4 AxisValue records, which
+        # requires a higher table version
+        statTable.Version = 0x00010002
+        multiAxisValues = _buildAxisValuesFormat4(
+            locations, axes, ttFont, windowsNames=windowsNames, macNames=macNames
+        )
+        axisValues = multiAxisValues + axisValues
+    ttFont["name"].names.sort()
+
+    # Store AxisRecords
+    axisRecordArray = ot.AxisRecordArray()
+    axisRecordArray.Axis = axisRecords
+    # XXX these should not be hard-coded but computed automatically
+    statTable.DesignAxisRecordSize = 8
+    statTable.DesignAxisRecord = axisRecordArray
+    statTable.DesignAxisCount = len(axisRecords)
+
+    statTable.AxisValueCount = 0
+    statTable.AxisValueArray = None
+    if axisValues:
+        # Store AxisValueRecords
+        axisValueArray = ot.AxisValueArray()
+        axisValueArray.AxisValue = axisValues
+        statTable.AxisValueArray = axisValueArray
+        statTable.AxisValueCount = len(axisValues)
+
+
+def _buildAxisRecords(axes, ttFont, windowsNames=True, macNames=True):
+    axisRecords = []
+    axisValues = []
+    for axisRecordIndex, axisDict in enumerate(axes):
+        axis = ot.AxisRecord()
+        axis.AxisTag = axisDict["tag"]
+        axis.AxisNameID = _addName(
+            ttFont, axisDict["name"], 256, windows=windowsNames, mac=macNames
+        )
+        axis.AxisOrdering = axisDict.get("ordering", axisRecordIndex)
+        axisRecords.append(axis)
+
+        for axisVal in axisDict.get("values", ()):
+            axisValRec = ot.AxisValue()
+            axisValRec.AxisIndex = axisRecordIndex
+            axisValRec.Flags = axisVal.get("flags", 0)
+            axisValRec.ValueNameID = _addName(
+                ttFont, axisVal["name"], windows=windowsNames, mac=macNames
+            )
+
+            if "value" in axisVal:
+                axisValRec.Value = axisVal["value"]
+                if "linkedValue" in axisVal:
+                    axisValRec.Format = 3
+                    axisValRec.LinkedValue = axisVal["linkedValue"]
+                else:
+                    axisValRec.Format = 1
+            elif "nominalValue" in axisVal:
+                axisValRec.Format = 2
+                axisValRec.NominalValue = axisVal["nominalValue"]
+                axisValRec.RangeMinValue = axisVal.get(
+                    "rangeMinValue", AXIS_VALUE_NEGATIVE_INFINITY
+                )
+                axisValRec.RangeMaxValue = axisVal.get(
+                    "rangeMaxValue", AXIS_VALUE_POSITIVE_INFINITY
+                )
+            else:
+                raise ValueError("Can't determine format for AxisValue")
+
+            axisValues.append(axisValRec)
+    return axisRecords, axisValues
+
+
+def _buildAxisValuesFormat4(locations, axes, ttFont, windowsNames=True, macNames=True):
+    axisTagToIndex = {}
+    for axisRecordIndex, axisDict in enumerate(axes):
+        axisTagToIndex[axisDict["tag"]] = axisRecordIndex
+
+    axisValues = []
+    for axisLocationDict in locations:
+        axisValRec = ot.AxisValue()
+        axisValRec.Format = 4
+        axisValRec.ValueNameID = _addName(
+            ttFont, axisLocationDict["name"], windows=windowsNames, mac=macNames
+        )
+        axisValRec.Flags = axisLocationDict.get("flags", 0)
+        axisValueRecords = []
+        for tag, value in axisLocationDict["location"].items():
+            avr = ot.AxisValueRecord()
+            avr.AxisIndex = axisTagToIndex[tag]
+            avr.Value = value
+            axisValueRecords.append(avr)
+        axisValueRecords.sort(key=lambda avr: avr.AxisIndex)
+        axisValRec.AxisCount = len(axisValueRecords)
+        axisValRec.AxisValueRecord = axisValueRecords
+        axisValues.append(axisValRec)
+    return axisValues
+
+
+def _addName(
+    ttFont: TTFont,
+    value: Union[STATName, STATNameStatement],
+    minNameID: int = 0,
+    windows: bool = True,
+    mac: bool = True,
+) -> int:
+    nameTable = ttFont["name"]
+    if isinstance(value, int):
+        # Already a nameID
+        return value
+    if isinstance(value, str):
+        names = dict(en=value)
+    elif isinstance(value, dict):
+        names = value
+    elif isinstance(value, list):
+        nameID = nameTable._findUnusedNameID()
+        for nameRecord in value:
+            if isinstance(nameRecord, STATNameStatement):
+                nameTable.setName(
+                    nameRecord.string,
+                    nameID,
+                    nameRecord.platformID,
+                    nameRecord.platEncID,
+                    nameRecord.langID,
+                )
+            else:
+                raise TypeError("value must be a list of STATNameStatements")
+        return nameID
+    else:
+        raise TypeError("value must be int, str, dict or list")
+    return nameTable.addMultilingualName(
+        names, ttFont=ttFont, windows=windows, mac=mac, minNameID=minNameID
+    )
+
+
+def buildMathTable(
+    ttFont,
+    constants=None,
+    italicsCorrections=None,
+    topAccentAttachments=None,
+    extendedShapes=None,
+    mathKerns=None,
+    minConnectorOverlap=0,
+    vertGlyphVariants=None,
+    horizGlyphVariants=None,
+    vertGlyphAssembly=None,
+    horizGlyphAssembly=None,
+):
+    """
+    Add a 'MATH' table to 'ttFont'.
+
+    'constants' is a dictionary of math constants. The keys are the constant
+    names from the MATH table specification (with capital first letter), and the
+    values are the constant values as numbers.
+
+    'italicsCorrections' is a dictionary of italic corrections. The keys are the
+    glyph names, and the values are the italic corrections as numbers.
+
+    'topAccentAttachments' is a dictionary of top accent attachments. The keys
+    are the glyph names, and the values are the top accent horizontal positions
+    as numbers.
+
+    'extendedShapes' is a set of extended shape glyphs.
+
+    'mathKerns' is a dictionary of math kerns. The keys are the glyph names, and
+    the values are dictionaries. The keys of these dictionaries are the side
+    names ('TopRight', 'TopLeft', 'BottomRight', 'BottomLeft'), and the values
+    are tuples of two lists. The first list contains the correction heights as
+    numbers, and the second list contains the kern values as numbers.
+
+    'minConnectorOverlap' is the minimum connector overlap as a number.
+
+    'vertGlyphVariants' is a dictionary of vertical glyph variants. The keys are
+    the glyph names, and the values are tuples of glyph name and full advance height.
+
+    'horizGlyphVariants' is a dictionary of horizontal glyph variants. The keys
+    are the glyph names, and the values are tuples of glyph name and full
+    advance width.
+
+    'vertGlyphAssembly' is a dictionary of vertical glyph assemblies. The keys
+    are the glyph names, and the values are tuples of assembly parts and italics
+    correction. The assembly parts are tuples of glyph name, flags, start
+    connector length, end connector length, and full advance height.
+
+    'horizGlyphAssembly' is a dictionary of horizontal glyph assemblies. The
+    keys are the glyph names, and the values are tuples of assembly parts
+    and italics correction. The assembly parts are tuples of glyph name, flags,
+    start connector length, end connector length, and full advance width.
+
+    Where a number is expected, an integer or a float can be used. The floats
+    will be rounded.
+
+    Example::
+
+        constants = {
+            "ScriptPercentScaleDown": 70,
+            "ScriptScriptPercentScaleDown": 50,
+            "DelimitedSubFormulaMinHeight": 24,
+            "DisplayOperatorMinHeight": 60,
+            ...
+        }
+        italicsCorrections = {
+            "fitalic-math": 100,
+            "fbolditalic-math": 120,
+            ...
+        }
+        topAccentAttachments = {
+            "circumflexcomb": 500,
+            "acutecomb": 400,
+            "A": 300,
+            "B": 340,
+            ...
+        }
+        extendedShapes = {"parenleft", "parenright", ...}
+        mathKerns = {
+            "A": {
+                "TopRight": ([-50, -100], [10, 20, 30]),
+                "TopLeft": ([50, 100], [10, 20, 30]),
+                ...
+            },
+            ...
+        }
+        vertGlyphVariants = {
+            "parenleft": [("parenleft", 700), ("parenleft.size1", 1000), ...],
+            "parenright": [("parenright", 700), ("parenright.size1", 1000), ...],
+            ...
+        }
+        vertGlyphAssembly = {
+            "braceleft": [
+                (
+                    ("braceleft.bottom", 0, 0, 200, 500),
+                    ("braceleft.extender", 1, 200, 200, 200)),
+                    ("braceleft.middle", 0, 100, 100, 700),
+                    ("braceleft.extender", 1, 200, 200, 200),
+                    ("braceleft.top", 0, 200, 0, 500),
+                ),
+                100,
+            ],
+            ...
+        }
+    """
+    glyphMap = ttFont.getReverseGlyphMap()
+
+    ttFont["MATH"] = math = ttLib.newTable("MATH")
+    math.table = table = ot.MATH()
+    table.Version = 0x00010000
+    table.populateDefaults()
+
+    table.MathConstants = _buildMathConstants(constants)
+    table.MathGlyphInfo = _buildMathGlyphInfo(
+        glyphMap,
+        italicsCorrections,
+        topAccentAttachments,
+        extendedShapes,
+        mathKerns,
+    )
+    table.MathVariants = _buildMathVariants(
+        glyphMap,
+        minConnectorOverlap,
+        vertGlyphVariants,
+        horizGlyphVariants,
+        vertGlyphAssembly,
+        horizGlyphAssembly,
+    )
+
+
+def _buildMathConstants(constants):
+    if not constants:
+        return None
+
+    mathConstants = ot.MathConstants()
+    for conv in mathConstants.getConverters():
+        value = otRound(constants.get(conv.name, 0))
+        if conv.tableClass:
+            assert issubclass(conv.tableClass, ot.MathValueRecord)
+            value = _mathValueRecord(value)
+        setattr(mathConstants, conv.name, value)
+    return mathConstants
+
+
+def _buildMathGlyphInfo(
+    glyphMap,
+    italicsCorrections,
+    topAccentAttachments,
+    extendedShapes,
+    mathKerns,
+):
+    if not any([extendedShapes, italicsCorrections, topAccentAttachments, mathKerns]):
+        return None
+
+    info = ot.MathGlyphInfo()
+    info.populateDefaults()
+
+    if italicsCorrections:
+        coverage = buildCoverage(italicsCorrections.keys(), glyphMap)
+        info.MathItalicsCorrectionInfo = ot.MathItalicsCorrectionInfo()
+        info.MathItalicsCorrectionInfo.Coverage = coverage
+        info.MathItalicsCorrectionInfo.ItalicsCorrectionCount = len(coverage.glyphs)
+        info.MathItalicsCorrectionInfo.ItalicsCorrection = [
+            _mathValueRecord(italicsCorrections[n]) for n in coverage.glyphs
+        ]
+
+    if topAccentAttachments:
+        coverage = buildCoverage(topAccentAttachments.keys(), glyphMap)
+        info.MathTopAccentAttachment = ot.MathTopAccentAttachment()
+        info.MathTopAccentAttachment.TopAccentCoverage = coverage
+        info.MathTopAccentAttachment.TopAccentAttachmentCount = len(coverage.glyphs)
+        info.MathTopAccentAttachment.TopAccentAttachment = [
+            _mathValueRecord(topAccentAttachments[n]) for n in coverage.glyphs
+        ]
+
+    if extendedShapes:
+        info.ExtendedShapeCoverage = buildCoverage(extendedShapes, glyphMap)
+
+    if mathKerns:
+        coverage = buildCoverage(mathKerns.keys(), glyphMap)
+        info.MathKernInfo = ot.MathKernInfo()
+        info.MathKernInfo.MathKernCoverage = coverage
+        info.MathKernInfo.MathKernCount = len(coverage.glyphs)
+        info.MathKernInfo.MathKernInfoRecords = []
+        for glyph in coverage.glyphs:
+            record = ot.MathKernInfoRecord()
+            for side in {"TopRight", "TopLeft", "BottomRight", "BottomLeft"}:
+                if side in mathKerns[glyph]:
+                    correctionHeights, kernValues = mathKerns[glyph][side]
+                    assert len(correctionHeights) == len(kernValues) - 1
+                    kern = ot.MathKern()
+                    kern.HeightCount = len(correctionHeights)
+                    kern.CorrectionHeight = [
+                        _mathValueRecord(h) for h in correctionHeights
+                    ]
+                    kern.KernValue = [_mathValueRecord(v) for v in kernValues]
+                    setattr(record, f"{side}MathKern", kern)
+            info.MathKernInfo.MathKernInfoRecords.append(record)
+
+    return info
+
+
+def _buildMathVariants(
+    glyphMap,
+    minConnectorOverlap,
+    vertGlyphVariants,
+    horizGlyphVariants,
+    vertGlyphAssembly,
+    horizGlyphAssembly,
+):
+    if not any(
+        [vertGlyphVariants, horizGlyphVariants, vertGlyphAssembly, horizGlyphAssembly]
+    ):
+        return None
+
+    variants = ot.MathVariants()
+    variants.populateDefaults()
+
+    variants.MinConnectorOverlap = minConnectorOverlap
+
+    if vertGlyphVariants or vertGlyphAssembly:
+        variants.VertGlyphCoverage, variants.VertGlyphConstruction = (
+            _buildMathGlyphConstruction(
+                glyphMap,
+                vertGlyphVariants,
+                vertGlyphAssembly,
+            )
+        )
+
+    if horizGlyphVariants or horizGlyphAssembly:
+        variants.HorizGlyphCoverage, variants.HorizGlyphConstruction = (
+            _buildMathGlyphConstruction(
+                glyphMap,
+                horizGlyphVariants,
+                horizGlyphAssembly,
+            )
+        )
+
+    return variants
+
+
+def _buildMathGlyphConstruction(glyphMap, variants, assemblies):
+    glyphs = set()
+    if variants:
+        glyphs.update(variants.keys())
+    if assemblies:
+        glyphs.update(assemblies.keys())
+    coverage = buildCoverage(glyphs, glyphMap)
+    constructions = []
+
+    for glyphName in coverage.glyphs:
+        construction = ot.MathGlyphConstruction()
+        construction.populateDefaults()
+
+        if variants and glyphName in variants:
+            construction.VariantCount = len(variants[glyphName])
+            construction.MathGlyphVariantRecord = []
+            for variantName, advance in variants[glyphName]:
+                record = ot.MathGlyphVariantRecord()
+                record.VariantGlyph = variantName
+                record.AdvanceMeasurement = otRound(advance)
+                construction.MathGlyphVariantRecord.append(record)
+
+        if assemblies and glyphName in assemblies:
+            parts, ic = assemblies[glyphName]
+            construction.GlyphAssembly = ot.GlyphAssembly()
+            construction.GlyphAssembly.ItalicsCorrection = _mathValueRecord(ic)
+            construction.GlyphAssembly.PartCount = len(parts)
+            construction.GlyphAssembly.PartRecords = []
+            for part in parts:
+                part_name, flags, start, end, advance = part
+                record = ot.GlyphPartRecord()
+                record.glyph = part_name
+                record.PartFlags = int(flags)
+                record.StartConnectorLength = otRound(start)
+                record.EndConnectorLength = otRound(end)
+                record.FullAdvance = otRound(advance)
+                construction.GlyphAssembly.PartRecords.append(record)
+
+        constructions.append(construction)
+
+    return coverage, constructions
+
+
+def _mathValueRecord(value):
+    value_record = ot.MathValueRecord()
+    value_record.Value = otRound(value)
+    return value_record

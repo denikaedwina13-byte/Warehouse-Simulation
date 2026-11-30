@@ -1,5 +1,5 @@
 import sys
-from fontTools.merge import main
+from fontTools.subset import main
 
 
 if __name__ == "__main__":
